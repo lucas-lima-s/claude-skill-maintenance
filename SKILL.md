@@ -1,6 +1,10 @@
 ---
 name: maintenance
 description: Deep cleanup and disk tiering for git repos, the Claude Code workspace, and the whole machine. Scoped runs (claude, projects, checks, system, dev-caches, appdata, games, onedrive, organize, cold-storage, empty-folders, registry). Use when the user asks to clean up, maintain, free disk space, organize files, find duplicates, tier storage across drives, dehydrate OneDrive, or run /maintenance [scope].
+allowed-tools:
+  - Bash
+  - Read
+  - Write
 ---
 
 # Maintenance — Deep Cleanup
@@ -60,8 +64,8 @@ For each repo listed below, run the cleanup function. Skip repos whose path does
    ```json
    {
      "repos": [
-       "C:/work/repo-a",
-       "C:/work/repo-a/submodule"
+       "<absolute-path-to-repo-a>",
+       "<absolute-path-to-repo-a>/submodule"
      ]
    }
    ```
