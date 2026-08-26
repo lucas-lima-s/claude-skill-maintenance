@@ -1,11 +1,10 @@
 # Design notes
 
-This project follows a no-inline-comments convention (see `pyproject.toml` /
-`CONTRIBUTING.md`): no explanatory comments in `.ps1`, embedded C#, or `.py`
-files. That rule would silently discard real engineering rationale that used
-to live as comments next to the two trickiest primitives in
-`scripts/cleanup_helpers.ps1`. This document is where that rationale lives
-instead — `SKILL.md`'s cross-cutting rules point back here.
+This project follows a no-inline-comments convention: no explanatory comments
+in `.ps1`, embedded C#, or `.py` files. That rule would silently discard real
+engineering rationale that used to live as comments next to the two trickiest
+primitives in `scripts/cleanup_helpers.ps1`. This document is where that
+rationale lives instead — `SKILL.md`'s cross-cutting rules point back here.
 
 ## 1. Why `FsSafe.DeleteTree` exists
 

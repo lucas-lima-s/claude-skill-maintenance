@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Hash files, group byte-identical duplicates, and emit a keep/delete plan. Never deletes."""
+
+from __future__ import annotations
 
 import argparse
 import hashlib
