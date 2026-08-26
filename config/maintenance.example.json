@@ -1,0 +1,23 @@
+{
+  "drives": ["C"],
+  "spillover_drive": null,
+  "cold_storage_root": null,
+  "scratch_root": null,
+  "scratch_max_age_days": 45,
+  "repos": [],
+  "repos_root_env": "SKILLS_REPOS_ROOT",
+  "repos_clean_excludes": [],
+  "protected_paths": [],
+  "protected_patterns": [],
+  "root_junk_names": ["$Windows.~WS", "OneDriveTemp", "Symbols", "Config.Msi", "found.000", "msdownld.tmp", "DumpStack.log.tmp", "TMP*.tmp"],
+  "temp_dir_globs": [],
+  "temp_dir_max_age_days": 7,
+  "transient_state_max_age_days": 30,
+  "report_retention_days": 30,
+  "skill_cache_names": [".mypy_cache", "__pycache__", ".pytest_cache", ".ruff_cache"],
+  "skill_cache_paths": [],
+  "game_library_roots": [],
+  "cloud_sync_roots": [],
+  "secrets_file": "~/.claude/credentials.env",
+  "tools": []
+}
