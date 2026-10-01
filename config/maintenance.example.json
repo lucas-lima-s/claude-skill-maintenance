@@ -7,6 +7,8 @@
   "repos": [],
   "repos_root_env": "SKILLS_REPOS_ROOT",
   "repos_clean_excludes": [],
+  "target_branch": null,
+  "protected_branches": ["main", "master"],
   "protected_paths": [],
   "protected_patterns": [],
   "root_junk_names": ["$Windows.~WS", "OneDriveTemp", "Symbols", "Config.Msi", "found.000", "msdownld.tmp", "DumpStack.log.tmp", "TMP*.tmp"],
@@ -18,6 +20,6 @@
   "skill_cache_paths": [],
   "game_library_roots": [],
   "cloud_sync_roots": [],
-  "secrets_file": "~/.claude/credentials.env",
+  "secrets_check_command": null,
   "tools": []
 }

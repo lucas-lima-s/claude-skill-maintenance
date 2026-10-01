@@ -32,6 +32,9 @@ def test_no_machine_specific_defaults():
     assert config["spillover_drive"] is None
     assert config["cold_storage_root"] is None
     assert config["scratch_root"] is None
+    assert config["target_branch"] is None
+    assert config["secrets_check_command"] is None
+    assert "secrets_file" not in config
     for key in (
         "repos",
         "protected_paths",
@@ -61,10 +64,7 @@ def test_no_absolute_paths_in_values():
             for item in value.values():
                 walk(item)
 
-    for key, value in config.items():
-        if key == "secrets_file":
-            assert value.startswith("~/")
-            continue
+    for value in config.values():
         walk(value)
 
 
@@ -75,3 +75,8 @@ def test_skill_md_references_every_config_key():
     combined = skill_text + setup_text
     for key in config:
         assert f"config.{key}" in combined or f"`{key}`" in combined, f"{key} is dead config"
+
+
+def test_protected_branches_default_keeps_trunk_names():
+    config = load_config()
+    assert {"main", "master"} <= set(config["protected_branches"])

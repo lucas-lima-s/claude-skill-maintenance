@@ -44,3 +44,47 @@ def test_protected_path_is_config_driven():
     )
     result = run_pwsh(command)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_missing_config_is_not_configured_and_never_loads_example(tmp_path):
+    scripts_dir = tmp_path / "scripts"
+    config_dir = tmp_path / "config"
+    scripts_dir.mkdir()
+    config_dir.mkdir()
+    shutil.copy(SCRIPT, scripts_dir / SCRIPT.name)
+    shutil.copy(CONFIG_EXAMPLE, config_dir / CONFIG_EXAMPLE.name)
+    copied = scripts_dir / SCRIPT.name
+    command = (
+        f". '{copied}'; "
+        "$cfg = Import-MaintenanceConfig; "
+        "if ($null -ne $cfg) { 'loaded'; exit 1 }; "
+        "if (Test-MaintenanceConfigured) { 'configured'; exit 1 }; "
+        "if (-not (Test-ProtectedPath 'C:/x/.git/config')) { 'baseline lost'; exit 1 }; "
+        "exit 0"
+    )
+    result = run_pwsh(command)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_safe_delete_removes_junction_without_touching_target(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep", encoding="utf-8")
+    link = tmp_path / "link"
+    try:
+        created = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        pytest.skip("cmd is not available")
+    if created.returncode != 0:
+        pytest.skip("cannot create a junction here")
+    command = f". '{SCRIPT}'; (Invoke-SafeDelete -Path '{link}').Status"
+    result = run_pwsh(command)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "link removed"
+    assert not link.exists()
+    assert (target / "keep.txt").read_text(encoding="utf-8") == "keep"

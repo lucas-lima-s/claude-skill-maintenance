@@ -1,38 +1,39 @@
 from __future__ import annotations
 
-import base64
+import ast
+import os
 import re
+import subprocess
+import tomllib
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 EXCLUDED_DIRS = {".git", ".venv", "__pycache__", ".ruff_cache", ".pytest_cache", "node_modules"}
-
-
-def _decode(b64: str) -> str:
-    return base64.b64decode(b64).decode()
-
-
-SECOND_ACCOUNT_AND_PRODUCT_PATTERN = re.compile(
-    _decode(
-        "REDACTED"
-        "REDACTED"
-        "ZW1pbw=="
-    ),
-    re.IGNORECASE,
-)
-
-EMPLOYER_PATTERN = re.compile(
-    _decode(
-        "REDACTED"
-    ),
-    re.IGNORECASE,
-)
-
-DOC_DRIFT_LITERALS = _decode(
-    "REDACTED"
-).split("|")
+LOCAL_DENYLIST = ROOT / "hygiene.local.toml"
+DENYLIST_ENV = "HYGIENE_DENYLIST"
+DENYLIST_REGEX_ENV = "HYGIENE_DENYLIST_REGEX"
 
 HARDCODED_HOME_PATTERN = re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+")
+
+
+def _split_env(name: str, separator: str) -> list[str]:
+    return [part.strip() for part in os.environ.get(name, "").split(separator) if part.strip()]
+
+
+def load_denylist() -> re.Pattern[str] | None:
+    terms = _split_env(DENYLIST_ENV, ",")
+    regexes = _split_env(DENYLIST_REGEX_ENV, ";;")
+    if LOCAL_DENYLIST.is_file():
+        data = tomllib.loads(LOCAL_DENYLIST.read_text(encoding="utf-8"))
+        terms.extend(str(item) for item in data.get("patterns") or [])
+        regexes.extend(str(item) for item in data.get("regexes") or [])
+    parts = [re.escape(term) for term in terms] + regexes
+    if not parts:
+        return None
+    return re.compile("|".join(parts), re.IGNORECASE)
+
 
 SECRET_PATTERN = re.compile(
     r"sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-|-----BEGIN [A-Z ]*PRIVATE KEY-----"
@@ -45,6 +46,18 @@ PORTUGUESE_PATTERN = re.compile(
 
 
 def iter_repo_files():
+    result = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode == 0:
+        for name in result.stdout.split("\0"):
+            path = ROOT / name
+            if name and path.is_file():
+                yield path
+        return
     for path in ROOT.rglob("*"):
         if not path.is_file():
             continue
@@ -60,31 +73,38 @@ def read_text(path: Path) -> str | None:
         return None
 
 
-def test_no_second_account_or_product_filenames():
+def test_no_local_denylist_terms():
+    pattern = load_denylist()
+    if pattern is None:
+        pytest.skip(f"no local deny-list: create {LOCAL_DENYLIST.name} or set {DENYLIST_ENV}")
     hits = []
     for path in iter_repo_files():
         text = read_text(path)
-        if text and SECOND_ACCOUNT_AND_PRODUCT_PATTERN.search(text):
+        if text and pattern.search(text):
             hits.append(path)
-    assert not hits, f"second-account/product references found in: {hits}"
+    assert not hits, f"local deny-list terms found in: {hits}"
 
 
-def test_no_employer_terms():
-    hits = []
-    for path in iter_repo_files():
-        text = read_text(path)
-        if text and EMPLOYER_PATTERN.search(text):
-            hits.append(path)
-    assert not hits, f"employer references found in: {hits}"
+def test_local_denylist_file_is_gitignored():
+    result = subprocess.run(
+        ["git", "-C", str(ROOT), "check-ignore", "-q", LOCAL_DENYLIST.name],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode == 128:
+        pytest.skip("not a git repository")
+    assert result.returncode == 0, f"{LOCAL_DENYLIST.name} must be gitignored"
 
 
-def test_no_doc_drift_paths():
-    hits = []
-    for path in iter_repo_files():
-        text = read_text(path)
-        if text and any(literal in text for literal in DOC_DRIFT_LITERALS):
-            hits.append(path)
-    assert not hits, f"stale doc-drift paths found in: {hits}"
+def test_tests_do_not_embed_encoded_term_lists():
+    for path in (ROOT / "tests").glob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = [alias.name for alias in node.names]
+                module = getattr(node, "module", None) or ""
+                assert "base64" not in names and module != "base64", f"{path.name} imports base64"
 
 
 def test_repos_root_env_documented_without_default():

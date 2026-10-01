@@ -10,6 +10,7 @@ __pycache__/
 venv/
 .env
 .env.local
+hygiene.local.toml
 
 # Editors
 .vscode/

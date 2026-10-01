@@ -1,17 +1,17 @@
 # claude-skill-maintenance
 
-A [Claude Code](https://claude.com/claude-code) skill for deep, config-driven
-Windows cleanup and storage tiering: thirteen scoped phases across git
-repositories, the Claude Code agent workspace, dev caches, application data,
-game libraries, cloud-sync folders and the registry — with safe-delete
-primitives and per-batch confirmation.
+An agent skill (Claude Code, Codex, Gemini/agy, Cursor) for config-driven
+Windows cleanup and storage tiering: scoped procedures across git
+repositories, agent CLI folders, dev caches, application data, game
+libraries, cloud-sync folders and the registry, with safe-delete primitives
+and per-batch confirmation.
 
 ## Why
 
 Disk cleanup advice on Windows is usually one of two things: a third-party
 "cleaner" you cannot audit, or a pile of one-off commands copied from a forum
 post. Neither scales to a machine an agent is trusted to operate on. This
-skill is a third option — an auditable, scoped, confirm-per-batch procedure,
+skill is a third option: an auditable, scoped, confirm-per-batch procedure,
 written once as a set of safe primitives and reused across every cleanup
 category, that an agent executes on your behalf and that you can read start
 to finish before you ever run it.
@@ -22,13 +22,17 @@ in this repository.
 
 ## Scopes
 
-`/maintenance [scope]` runs one scope, or every scope when none is given.
+`/maintenance <scope>` runs one scope. With no scope it runs nothing: it lists
+the scopes and asks. `all` runs only the non-destructive-by-default set and
+asks for confirmation first; `projects`, `system`, `onedrive`, `registry`,
+`organize` and `update-tools` must be named explicitly.
 
 | Scope | Aliases | What it does |
 |---|---|---|
-| `claude` | `cc`, `workspace` | Cleanup under `~/.claude/` (workspaces, downloads, caches, reports) |
-| `projects` | `projetos`, `repos`, `git` | Git cleanup across configured repositories |
-| `checks` | `consistency`, `health` | Consistency checks (repository inventory, secrets file health, skill freshness) |
+| `claude` | `cc`, `workspace` | Cleanup under `~/.claude/` (workspaces, downloads, caches, reports); skill roots are report-only |
+| `agents` | `other-agents`, `codex`, `cursor` | Regenerable caches of other agent CLIs (`~/.codex`, `~/.agents`, `~/.gemini`, `~/.cursor`) |
+| `projects` | `projetos`, `repos`, `git` | Git sync and cleanup across configured repositories: skips worktrees, no `git clean -x`, deletes only merged branches |
+| `checks` | `consistency`, `health` | Consistency checks (repository inventory, secrets health and plaintext residue, skill freshness) |
 | `system` | `sys`, `windows` | Windows root-junk sweep + admin tiering (hiberfil/pagefile/minidump) |
 | `dev-caches` | `dev`, `caches` | Relocatable dev tool caches + relocation env vars |
 | `appdata` | `app` | Orphan AppData of uninstalled apps/games |
@@ -40,13 +44,20 @@ in this repository.
 | `organize` | `organizar`, `tiering`, `dedup` | Dedup + reorganize + tier moves, batch-confirmed, with undo |
 | `update-tools` | `update`, `tools`, `atualizar` | `git pull --ff-only` on git-backed skills + configured tool version checks |
 
-Full phase-by-phase behavior lives in `SKILL.md`.
+`SKILL.md` holds the safety rules and the router; each scope's procedure
+lives in `references/<scope>.md`.
 
 ## Safety model
 
-- **Confirm per batch.** Every destructive operation — delete, move to cold
-  storage, dehydrate — shows what will be affected and its total size, and
-  requires explicit confirmation, before it runs.
+- **Confirm per batch.** Every destructive operation (delete, move to cold
+  storage, dehydrate, branch deletion) shows what will be affected and its
+  total size, and requires explicit confirmation before it runs. The only
+  exemptions are regenerable caches and age-guarded transient state, listed
+  explicitly in `SKILL.md`.
+- **Git work is never discarded.** No `git clean -x`, no reflog expiry, no
+  forced branch deletion, no worktree changes.
+- **Links are removed as links.** Skill roots full of symlinks are reported,
+  not swept; a broken link is removed with a non-recursive delete.
 - **Missing directory means skip, never create.** A scope never manufactures
   the directory structure it expects; if it isn't there, that's a no-op, not
   an error.
@@ -54,15 +65,15 @@ Full phase-by-phase behavior lives in `SKILL.md`.
   free-space delta after the fact, never from a recursive pre-scan (slow, and
   it competes with the deletion for I/O on a spinning disk).
 - **Unconfigured means skip, never guessed.** A scope whose required
-  configuration keys are unset reports `<scope>: not configured — see
-  SETUP.md` and stops. It never falls back to "every drive" or "every folder
+  configuration keys are unset reports `<scope>: not configured, see
+  SETUP.md` and stops. The example config is never loaded as a live one. It never falls back to "every drive" or "every folder
   under this root" for anything destructive.
 
 ## Configuration
 
-Every machine-specific fact — which drives to scan, where the spillover and
+Every machine-specific fact (which drives to scan, where the spillover and
 cold-storage tiers are, which repositories to clean, which paths are
-off-limits, which external tools to version-check — lives in one JSON file
+off-limits, which external tools to version-check) lives in one JSON file
 you create yourself:
 
 ```bash
@@ -79,6 +90,8 @@ cp config/maintenance.example.json config/maintenance.json
   "repos": [],
   "repos_root_env": "SKILLS_REPOS_ROOT",
   "repos_clean_excludes": [],
+  "target_branch": null,
+  "protected_branches": ["main", "master"],
   "protected_paths": [],
   "protected_patterns": [],
   "root_junk_names": ["$Windows.~WS", "OneDriveTemp", "Symbols", "Config.Msi", "found.000", "msdownld.tmp", "DumpStack.log.tmp", "TMP*.tmp"],
@@ -90,13 +103,13 @@ cp config/maintenance.example.json config/maintenance.json
   "skill_cache_paths": [],
   "game_library_roots": [],
   "cloud_sync_roots": [],
-  "secrets_file": "~/.claude/credentials.env",
+  "secrets_check_command": null,
   "tools": []
 }
 ```
 
 Every one of drives, spillover, cold storage, scratch root, game libraries,
-cloud-sync roots and protected paths is yours to fill in — none of them ships
+cloud-sync roots and protected paths is yours to fill in; none of them ships
 with a default that points at any real machine. See `SETUP.md` for a
 key-by-key table of what each one controls and what happens when it is left
 unset.
@@ -108,9 +121,9 @@ Everything destructive routes through a handful of PowerShell functions in
 
 | Function | Purpose |
 |---|---|
-| `Import-MaintenanceConfig` / `Get-MaintenanceConfig` | Load `config/maintenance.json` (or the example) and merge its protections into the active pattern set |
+| `Import-MaintenanceConfig` / `Get-MaintenanceConfig` | Load `config/maintenance.json` (returns `$null`, meaning not configured, when it is missing) and merge its protections into the active pattern set |
 | `Test-ProtectedPath` | Check a path against the technical baseline plus your configured protections |
-| `Invoke-SafeDelete` | `Remove-Item`, falling back to a reparse-point-safe .NET delete when the harness blocks the former |
+| `Invoke-SafeDelete` | Removes a link as a link (`[IO.Directory]::Delete(path, $false)`); otherwise `Remove-Item`, falling back to a reparse-point-safe .NET delete |
 | `Measure-Recovery` | Report free-space delta across drives around a scriptblock |
 | `Remove-EmptyFolders` | Deepest-first empty-directory sweep, skipping protected/reparse paths |
 | `Get-CloudOnlyState` | Count cloud-only vs. local files under a path (by the `Offline` attribute) |
@@ -124,15 +137,15 @@ simpler approach for each doesn't work.
 
 Hashes files under one or more roots, groups byte-identical duplicates by a
 size prefilter + SHA-256, and emits a keep/delete plan. It never deletes
-anything itself — deletion is always a separate, confirmed step.
+anything itself; deletion is always a separate, confirmed step.
 
 ```console
-$ python scripts/dedup_sha256.py ./sample-tree
+$ "$SKILLS_PYTHON" scripts/dedup_sha256.py ./sample-tree
 duplicate groups: 1
 reclaimable: 0.0 GB across 1 files
   DELETE sample-tree/copy/notes.txt
 
-$ python scripts/dedup_sha256.py ./sample-tree --json
+$ "$SKILLS_PYTHON" scripts/dedup_sha256.py ./sample-tree --json
 {
   "duplicate_groups": 1,
   "keep": ["sample-tree/original/notes.txt"],
@@ -152,13 +165,15 @@ $ python scripts/dedup_sha256.py ./sample-tree --json
 
 ## Install
 
-1. Copy this repository's contents into `~/.claude/skills/maintenance/`.
+1. Clone this repository and link it into each agent's skill directory
+   (`~/.claude/skills/maintenance`, `~/.agents/skills/maintenance`, ...), or
+   let your skill-sync tool create the links.
 2. `cp config/maintenance.example.json config/maintenance.json` and fill in
    your own drives, roots, and protected paths.
 3. Set `SKILLS_PYTHON` (and, for the `projects` scope, `SKILLS_REPOS_ROOT` or
-   whatever env var name you put in `config.repos_root_env`) — see
+   whatever env var name you put in `config.repos_root_env`); see
    `SETUP.md`.
-4. Run `/maintenance checks` first — it's report-only — before running any
+4. Run `/maintenance checks` first (it is report-only) before running any
    destructive scope.
 
 ## Requirements
@@ -169,4 +184,4 @@ $ python scripts/dedup_sha256.py ./sample-tree --json
 
 ## License
 
-MIT — see `LICENSE`.
+MIT, see `LICENSE`.

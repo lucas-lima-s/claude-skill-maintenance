@@ -3,6 +3,7 @@ $script:BaselineProtectedPatterns = @(
     '[\\/]site-packages($|[\\/])', '\.dist-info($|[\\/])'
 )
 $script:Config = $null
+$script:ConfigState = $null
 $script:ProtectedPatterns = $script:BaselineProtectedPatterns
 
 if (-not ('FsSafe' -as [type])) {
@@ -29,11 +30,15 @@ function Import-MaintenanceConfig {
     if (-not $Path) {
         $root = Split-Path -Parent $PSScriptRoot
         $Path = Join-Path $root 'config/maintenance.json'
-        if (-not (Test-Path -LiteralPath $Path)) {
-            $Path = Join-Path $root 'config/maintenance.example.json'
-        }
+    }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        $script:Config = $null
+        $script:ConfigState = 'not configured'
+        $script:ProtectedPatterns = $script:BaselineProtectedPatterns
+        return $null
     }
     $cfg = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    $script:ConfigState = 'configured'
     $script:Config = $cfg
 
     $patterns = @() + $script:BaselineProtectedPatterns
@@ -48,8 +53,12 @@ function Import-MaintenanceConfig {
 }
 
 function Get-MaintenanceConfig {
-    if ($null -eq $script:Config) { Import-MaintenanceConfig | Out-Null }
+    if ($null -eq $script:Config -and $script:ConfigState -ne 'not configured') { Import-MaintenanceConfig | Out-Null }
     return $script:Config
+}
+
+function Test-MaintenanceConfigured {
+    return $null -ne (Get-MaintenanceConfig)
 }
 
 function Test-ProtectedPath {
@@ -63,7 +72,15 @@ function Get-FreeGB { param([string]$Drive) [math]::Round((Get-Volume -DriveLett
 function Invoke-SafeDelete {
     param([string]$Path)
     if (Test-ProtectedPath $Path) { return [pscustomobject]@{ Path = $Path; Status = 'PROTECTED' } }
-    if (-not (Test-Path -LiteralPath $Path)) { return [pscustomobject]@{ Path = $Path; Status = 'absent' } }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return [pscustomobject]@{ Path = $Path; Status = 'absent' } }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        try {
+            if ($item.PSIsContainer) { [IO.Directory]::Delete($item.FullName, $false) } else { [IO.File]::Delete($item.FullName) }
+        } catch {}
+        $linkStatus = if ($null -ne (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) { 'LEFT' } else { 'link removed' }
+        return [pscustomobject]@{ Path = $Path; Status = $linkStatus }
+    }
     Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $Path) { try { [FsSafe]::DeleteTree($Path) } catch {} }
     $status = if (Test-Path -LiteralPath $Path) { 'LEFT' } else { 'removed' }

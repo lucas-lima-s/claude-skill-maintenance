@@ -11,18 +11,19 @@ pwsh -NoProfile -Command "$PSVersionTable.PSVersion.ToString()"  # 7.x required 
 
 ## Project shape
 
-- `SKILL.md` is the spine: a scope table (13 scopes) mapped to phases, each phase a
-  self-contained procedure the agent follows. Every scope that touches a
-  machine-specific location reads `config/maintenance.json` — never hardcode a drive
+- `SKILL.md` is the router: safety rules, the scope table and agent portability.
+  Each scope's procedure lives in `references/<scope>.md`, which the agent reads
+  only for the scope being run. Every scope that touches a
+  machine-specific location reads `config/maintenance.json`; never hardcode a drive
   letter, a username, or a product name back into a phase; add a key to
   `config/maintenance.example.json` instead and read it from there.
 - `scripts/cleanup_helpers.ps1` holds the destructive primitives
   (`Invoke-SafeDelete`, `Measure-Recovery`, `Remove-EmptyFolders`,
   `Get-CloudOnlyState`, `Test-ProtectedPath`, `Get-PathLocker`) plus config loading
-  (`Import-MaintenanceConfig`, `Get-MaintenanceConfig`). Keep function names stable —
-  `SKILL.md` references them by name.
+  (`Import-MaintenanceConfig`, `Get-MaintenanceConfig`, `Test-MaintenanceConfigured`).
+  Keep function names stable: `SKILL.md` and `references/` use them by name.
 - `scripts/dedup_sha256.py` is the only runtime code that touches file content; it
-  must never delete anything itself — that stays the caller's job, gated by the "R"
+  must never delete anything itself; that stays the caller's job, gated by the "R"
   rule (confirm before destroying).
 - `docs/design-notes.md` is where non-obvious engineering rationale lives, since the
   project convention (see below) forbids inline comments.
@@ -32,10 +33,11 @@ pwsh -NoProfile -Command "$PSVersionTable.PSVersion.ToString()"  # 7.x required 
 1. Add any new machine-specific value as a key in
    `config/maintenance.example.json` with a neutral default: `null`/`[]` for
    "not configured", never a real path.
-2. Update `SKILL.md`'s scope table and the phase section together — they must stay
-   consistent (scope name, aliases, phase number, one-line description).
+2. Update `SKILL.md`'s scope table and the scope's file under `references/`
+   together; they must stay consistent (scope name, aliases, reference file,
+   whether it is part of `all`). Destructive scopes stay out of `all`.
 3. State explicitly what happens when the new config key is unset: report
-   `<scope>: not configured — see SETUP.md` and skip; never guess a default, never
+   `<scope>: not configured, see SETUP.md` and skip; never guess a default, never
    create a directory.
 4. Update `SETUP.md`'s key-by-key configuration table.
 5. Add or extend a test in `tests/test_config_example.py` so the new key is asserted
@@ -71,7 +73,7 @@ your own machine into an example, replace it with a placeholder
 - If you touch `dedup_sha256.py`, keep its JSON contract
   (`duplicate_groups`, `keep`, `delete`, `reclaim_gb`, `groups[].sha256`,
   `groups[].members[].path|size`) byte-for-byte identical unless you also update
-  every caller in `SKILL.md`.
+  every caller in `references/`.
 
 ## Commit style
 

@@ -1,0 +1,5 @@
+# Copy to hygiene.local.toml (gitignored). Extra substrings the hygiene test
+# should reject. Do not commit real nicknames, employer names, or product keys.
+patterns = []
+regexes = []
+
