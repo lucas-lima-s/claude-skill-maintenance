@@ -1,3 +1,8 @@
+. (Join-Path $PSScriptRoot 'denycore.ps1')
+. (Join-Path $PSScriptRoot 'plan.ps1')
+. (Join-Path $PSScriptRoot 'measure.ps1')
+. (Join-Path $PSScriptRoot 'quarantine.ps1')
+
 $script:BaselineProtectedPatterns = @(
     '[\\/]\.git($|[\\/])', '[\\/]node_modules($|[\\/])', '[\\/]\.venv($|[\\/])',
     '[\\/]site-packages($|[\\/])', '\.dist-info($|[\\/])'
@@ -5,6 +10,8 @@ $script:BaselineProtectedPatterns = @(
 $script:Config = $null
 $script:ConfigState = $null
 $script:ProtectedPatterns = $script:BaselineProtectedPatterns
+$script:ProtectedPathPatterns = @()
+$script:ProtectedLiterals = @()
 
 if (-not ('FsSafe' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -25,12 +32,23 @@ public static class FsSafe {
 '@
 }
 
+function ConvertTo-ProtectedPathPattern {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $normalized = $Path.Trim().Replace('/', '\').TrimEnd('\')
+    if ($normalized.Length -eq 0) { return $null }
+    $escaped = [regex]::Escape($normalized).Replace('\*', '[^\\]*').Replace('\?', '[^\\]')
+    return '(?i)^' + $escaped + '($|\\)'
+}
+
 function Import-MaintenanceConfig {
     param([string]$Path)
     if (-not $Path) {
         $root = Split-Path -Parent $PSScriptRoot
         $Path = Join-Path $root 'config/maintenance.json'
     }
+    $script:ProtectedPathPatterns = @()
+    $script:ProtectedLiterals = @()
     if (-not (Test-Path -LiteralPath $Path)) {
         $script:Config = $null
         $script:ConfigState = 'not configured'
@@ -43,12 +61,21 @@ function Import-MaintenanceConfig {
 
     $patterns = @() + $script:BaselineProtectedPatterns
     if ($cfg.protected_patterns) { $patterns += $cfg.protected_patterns }
-    if ($cfg.protected_paths) {
-        foreach ($p in $cfg.protected_paths) {
-            $patterns += ('^' + [regex]::Escape($p))
+    $script:ProtectedPatterns = $patterns
+
+    $pathPatterns = @()
+    $literals = @()
+    foreach ($p in @($cfg.protected_paths)) {
+        $pattern = ConvertTo-ProtectedPathPattern -Path ([string]$p)
+        if ($null -eq $pattern) { continue }
+        $pathPatterns += $pattern
+        if (([string]$p) -notmatch '[*?]') {
+            $converted = ConvertTo-DenyPath -Path ([System.Environment]::ExpandEnvironmentVariables([string]$p))
+            if ($converted.Ok) { $literals += [string]$p }
         }
     }
-    $script:ProtectedPatterns = $patterns
+    $script:ProtectedPathPatterns = $pathPatterns
+    $script:ProtectedLiterals = $literals
     return $cfg
 }
 
@@ -61,30 +88,76 @@ function Test-MaintenanceConfigured {
     return $null -ne (Get-MaintenanceConfig)
 }
 
+function Get-DeleteDenial {
+    param([string]$Path, [bool]$IsLink = $false)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return 'empty-path' }
+    foreach ($p in $script:ProtectedPatterns) { if ($Path -match $p) { return 'protected-pattern' } }
+    $normalized = $Path.Replace('/', '\')
+    foreach ($p in $script:ProtectedPathPatterns) { if ($normalized -match $p) { return 'protected-path' } }
+    $verdict = Test-DenyPath -Path $Path -ExtraDeny $script:ProtectedLiterals
+    if ($verdict.Denied -and -not ($IsLink -and $verdict.Reason -eq 'reparse-point')) { return [string]$verdict.Reason }
+    return $null
+}
+
 function Test-ProtectedPath {
     param([string]$Path)
-    foreach ($p in $script:ProtectedPatterns) { if ($Path -match $p) { return $true } }
-    return $false
+    return $null -ne (Get-DeleteDenial -Path $Path)
 }
 
 function Get-FreeGB { param([string]$Drive) [math]::Round((Get-Volume -DriveLetter $Drive).SizeRemaining / 1GB, 2) }
 
+function New-DeleteResult {
+    param([string]$Path, [string]$Status, [string]$Reason = '')
+    [pscustomobject]@{ Path = $Path; Status = $Status; Reason = $Reason }
+}
+
 function Invoke-SafeDelete {
-    param([string]$Path)
-    if (Test-ProtectedPath $Path) { return [pscustomobject]@{ Path = $Path; Status = 'PROTECTED' } }
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-    if ($null -eq $item) { return [pscustomobject]@{ Path = $Path; Status = 'absent' } }
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        $Plan = $null,
+        [string]$ItemId = '',
+        [switch]$Exempt
+    )
+    $planned = $null
+    if ($null -ne $Plan) {
+        if ([string]::IsNullOrWhiteSpace($ItemId)) { return New-DeleteResult -Path $Path -Status 'REFUSED' -Reason 'item-id-required' }
+        try { $planned = Assert-PlanItemUnchanged -Plan $Plan -ItemId $ItemId -ExtraDeny $script:ProtectedLiterals }
+        catch { return New-DeleteResult -Path $Path -Status 'REFUSED' -Reason ([string]$_.Exception.Message) }
+        if ([string]$planned.action -ne 'delete') { return New-DeleteResult -Path $Path -Status 'REFUSED' -Reason 'plan-item-not-delete' }
+    }
+    elseif (-not $Exempt) {
+        return New-DeleteResult -Path $Path -Status 'NO-PLAN' -Reason 'a plan item or -Exempt is required'
+    }
+
+    $state = Get-PathState -Path $Path
+    if ($state -eq 'absent') { return New-DeleteResult -Path $Path -Status 'absent' }
+    if ($state -ne 'present') { return New-DeleteResult -Path $Path -Status 'unknown' -Reason $state }
+    $probe = ConvertTo-ProbePath -Path $Path
+    $attributes = [System.IO.File]::GetAttributes($probe)
+    $isLink = [bool]($attributes -band [System.IO.FileAttributes]::ReparsePoint)
+    $isDirectory = [bool]($attributes -band [System.IO.FileAttributes]::Directory)
+    $denial = Get-DeleteDenial -Path $Path -IsLink $isLink
+    if ($null -ne $denial) { return New-DeleteResult -Path $Path -Status 'PROTECTED' -Reason $denial }
+    if ($null -ne $planned) {
+        $resolved = (Test-DenyPath -Path $Path -ExtraDeny $script:ProtectedLiterals).Path
+        if (-not ([string]$planned.path).Equals($resolved, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return New-DeleteResult -Path $Path -Status 'REFUSED' -Reason 'plan-item-path-mismatch'
+        }
+    }
+
+    if ($isLink) {
         try {
-            if ($item.PSIsContainer) { [IO.Directory]::Delete($item.FullName, $false) } else { [IO.File]::Delete($item.FullName) }
-        } catch {}
-        $linkStatus = if ($null -ne (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) { 'LEFT' } else { 'link removed' }
-        return [pscustomobject]@{ Path = $Path; Status = $linkStatus }
+            if ($isDirectory) { [IO.Directory]::Delete($probe, $false) } else { [IO.File]::Delete($probe) }
+        } catch { $null = $_ }
+        $linkStatus = if ((Get-PathState -Path $Path) -eq 'absent') { 'link removed' } else { 'LEFT' }
+        return New-DeleteResult -Path $Path -Status $linkStatus
     }
     Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $Path) { try { [FsSafe]::DeleteTree($Path) } catch {} }
-    $status = if (Test-Path -LiteralPath $Path) { 'LEFT' } else { 'removed' }
-    [pscustomobject]@{ Path = $Path; Status = $status }
+    if ((Get-PathState -Path $Path) -ne 'absent') { try { [FsSafe]::DeleteTree($Path) } catch { $null = $_ } }
+    $after = Get-PathState -Path $Path
+    $status = if ($after -eq 'absent') { 'removed' } elseif ($after -eq 'present') { 'LEFT' } else { 'unknown' }
+    New-DeleteResult -Path $Path -Status $status
 }
 
 function Measure-Recovery {
@@ -107,18 +180,27 @@ function Measure-Recovery {
 
 function Remove-EmptyFolders {
     param([string]$Root, [int]$MaxDepth = 6)
-    if (-not (Test-Path -LiteralPath $Root)) { return }
+    $rootState = Get-PathState -Path $Root
+    if ($rootState -eq 'absent') { return }
+    if ($rootState -ne 'present') { return "empty folders under ${Root}: not checked ($rootState)" }
     $removed = 0
-    Get-ChildItem -LiteralPath $Root -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+    $skipped = 0
+    $enumerationErrors = @()
+    $directories = @(Get-ChildItem -LiteralPath $Root -Recurse -Directory -Force -ErrorAction SilentlyContinue -ErrorVariable enumerationErrors)
+    if ($enumerationErrors.Count -gt 0) { $skipped += $enumerationErrors.Count }
+    $candidates = $directories |
         Where-Object { -not ($_.Attributes -match 'ReparsePoint') -and -not (Test-ProtectedPath $_.FullName) } |
-        Sort-Object { $_.FullName.Length } -Descending |
-        ForEach-Object {
-            if (-not (Get-ChildItem -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue)) {
-                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
-                if (-not (Test-Path -LiteralPath $_.FullName)) { $removed++ }
-            }
-        }
-    "empty folders removed under ${Root}: $removed"
+        Sort-Object { $_.FullName.Length } -Descending
+    foreach ($directory in $candidates) {
+        $emptyState = Get-DirectoryEmptyState -Path $directory.FullName
+        if ($emptyState -eq 'absent' -or $emptyState -eq 'nonempty') { continue }
+        if ($emptyState -ne 'empty') { $skipped++; continue }
+        try { [System.IO.Directory]::Delete((ConvertTo-ProbePath -Path $directory.FullName), $false) } catch { $skipped++; continue }
+        if ((Get-PathState -Path $directory.FullName) -eq 'absent') { $removed++ }
+    }
+    $message = "empty folders removed under ${Root}: $removed"
+    if ($skipped -gt 0) { $message += "; skipped as unreadable or unverifiable: $skipped" }
+    $message
 }
 
 function Get-CloudOnlyState {

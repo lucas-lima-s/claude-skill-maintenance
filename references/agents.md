@@ -7,25 +7,40 @@ section 2.4 of `references/claude.md`.
 
 ## Codex (`~/.codex/`)
 
+Every removal goes through `Invoke-SafeDelete` (`scripts/cleanup_helpers.ps1`;
+see `references/machine.md`, cross-cutting rules): `-Exempt` for the exempt
+steps, a plan item for the R rule.
+
 Exempt:
 
-```bash
-: > ~/.codex/log/codex-tui.log 2>/dev/null
-rm -rf ~/.codex/.tmp/bundled-marketplaces ~/.codex/.tmp/marketplaces ~/.codex/.tmp/plugins ~/.codex/.tmp/legacy-primary-runtime-skills
-rm -rf ~/.codex/tmp/*
-rm -f ~/.codex/vendor_imports/skills-curated-cache.json
+```powershell
+. "<skill-dir>/scripts/cleanup_helpers.ps1"
+Import-MaintenanceConfig | Out-Null
+if ((Get-PathState -Path "$HOME/.codex/log/codex-tui.log") -eq 'present') {
+    Set-Content -LiteralPath "$HOME/.codex/log/codex-tui.log" -Value $null -ErrorAction SilentlyContinue
+}
+foreach ($name in 'bundled-marketplaces', 'marketplaces', 'plugins', 'legacy-primary-runtime-skills') {
+    Invoke-SafeDelete -Path "$HOME/.codex/.tmp/$name" -Exempt
+}
+if ((Get-PathState -Path "$HOME/.codex/tmp") -eq 'present') {
+    Get-ChildItem -LiteralPath "$HOME/.codex/tmp" -Force -ErrorAction SilentlyContinue |
+        ForEach-Object { Invoke-SafeDelete -Path $_.FullName -Exempt }
+}
+Invoke-SafeDelete -Path "$HOME/.codex/vendor_imports/skills-curated-cache.json" -Exempt
 ```
 
 The TUI log is truncated, not deleted, because the CLI may hold it open.
 
-R rule (user history): session transcripts older than 30 days,
+R rule (user history): session transcripts older than 30 days. List them:
 
-```bash
-find ~/.codex/sessions -type f -name "*.jsonl" -mtime +30 2>/dev/null
+```powershell
+$cutoff = (Get-Date).AddDays(-30)
+Get-ChildItem -LiteralPath "$HOME/.codex/sessions" -Recurse -File -Filter '*.jsonl' -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -lt $cutoff } | Select-Object FullName, Length, LastWriteTime
 ```
 
-then `-delete` on the confirmed list and
-`find ~/.codex/sessions -type d -empty -delete`.
+then delete the confirmed list with `Invoke-SafeDelete` through plan items, and
+sweep the emptied folders with `Remove-EmptyFolders -Root "$HOME/.codex/sessions"`.
 
 Residue (report, R rule, never read content): `~/.codex/credentials.env*`.
 

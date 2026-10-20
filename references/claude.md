@@ -4,6 +4,27 @@ Read `SKILL.md` first. Steps marked **(exempt)** delete regenerable data
 without asking, as listed in the R rule exemptions; every other deletion here
 needs the R rule. Base path: `~/.claude/`.
 
+**Deleting.** Every removal in this scope goes through `Invoke-SafeDelete`
+(`scripts/cleanup_helpers.ps1`, see `references/machine.md`, cross-cutting
+rules): `-Exempt` for the steps marked **(exempt)**, a plan item
+(`-Plan <plan> -ItemId <id>`) for every step under the R rule. Listing stays
+read-only, and the age guard is applied to the listing, never to the delete.
+The snippets below assume this preamble:
+
+```powershell
+. "<skill-dir>/scripts/cleanup_helpers.ps1"
+$config = Import-MaintenanceConfig
+function Remove-Aged {
+    param([string]$Root, [int]$Days, [switch]$TopLevelFolders)
+    if ((Get-PathState -Path $Root) -ne 'present') { return }
+    $cutoff = (Get-Date).AddDays(-$Days)
+    $found = if ($TopLevelFolders) { Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue }
+             else { Get-ChildItem -LiteralPath $Root -Recurse -File -Force -ErrorAction SilentlyContinue }
+    $found | Where-Object { $_.LastWriteTime -lt $cutoff } |
+        ForEach-Object { Invoke-SafeDelete -Path $_.FullName -Exempt }
+}
+```
+
 ## 2.1 Stale workspaces (`~/.claude/projects/`)
 
 For each workspace directory, reconstruct the original path (replace leading
@@ -49,9 +70,8 @@ itself.
 3. Protected, never candidates: `synced/`, any name starting with `.`, and any
    entry that is a reparse point with an existing target.
 4. A broken link is removed only after the R rule, and only with
-   `[IO.Directory]::Delete("<path>", $false)` from PowerShell. Never `rm -rf`,
-   `Remove-Item -Recurse` or Explorer on a link: those can recurse into the
-   target repository.
+   `[IO.Directory]::Delete("<path>", $false)` from PowerShell. Never a recursive
+   delete or Explorer on a link: those can recurse into the target repository.
 
 ## 2.5 Skill report directories
 
@@ -61,11 +81,21 @@ For each real skill directory (link targets resolved as in 2.7) containing
 ## 2.6 Cache and debug (exempt)
 
 Delete the contents of `~/.claude/cache/` and `~/.claude/debug/`, keeping
-`~/.claude/cache/session-log.csv` and `~/.claude/cache/changelog.md`. Also:
+`~/.claude/cache/session-log.csv` and `~/.claude/cache/changelog.md`. Also the
+tool caches next to the configuration:
 
-```bash
-rm -rf ~/.claude/.mypy_cache ~/.claude/.pytest_cache
-rm -rf ~/.claude/tests/.mypy_cache ~/.claude/tests/.pytest_cache ~/.claude/tests/__pycache__
+```powershell
+$keep = 'session-log.csv', 'changelog.md'
+foreach ($root in "$HOME/.claude/cache", "$HOME/.claude/debug") {
+    if ((Get-PathState -Path $root) -ne 'present') { continue }
+    Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notin $keep } |
+        ForEach-Object { Invoke-SafeDelete -Path $_.FullName -Exempt }
+}
+foreach ($path in "$HOME/.claude/.mypy_cache", "$HOME/.claude/.pytest_cache",
+    "$HOME/.claude/tests/.mypy_cache", "$HOME/.claude/tests/.pytest_cache", "$HOME/.claude/tests/__pycache__") {
+    Invoke-SafeDelete -Path $path -Exempt
+}
 ```
 
 ## 2.7 Skill runtime caches (exempt)
@@ -81,10 +111,14 @@ done | sort -u
 
 For each resolved directory, remove every directory named in
 `config.skill_cache_names` (default `.mypy_cache`, `__pycache__`,
-`.pytest_cache`, `.ruff_cache`):
+`.pytest_cache`, `.ruff_cache`), listing first and deleting each match:
 
-```bash
-find "<resolved-dir>" -type d -name "<name>" -not -path "*/.git/*" -prune -exec rm -rf {} +
+```powershell
+$names = if ($config.skill_cache_names) { @($config.skill_cache_names) }
+         else { '.mypy_cache', '__pycache__', '.pytest_cache', '.ruff_cache' }
+Get-ChildItem -LiteralPath "<resolved-dir>" -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -in $names -and $_.FullName -notmatch '[\\/]\.git[\\/]' } |
+    ForEach-Object { Invoke-SafeDelete -Path $_.FullName -Exempt }
 ```
 
 plus every path in `config.skill_cache_paths`. Never touch a skill's `.git/`,
@@ -105,20 +139,26 @@ Never touch `~/.claude/plugins/` itself or its siblings (`installed_plugins.json
 
 N = `config.transient_state_max_age_days` (default 30).
 
-```bash
-find ~/.claude/file-history    -type f -mtime +N -delete 2>/dev/null
-find ~/.claude/shell-snapshots -type f -mtime +N -delete 2>/dev/null
-find ~/.claude/session-env     -type f -mtime +N -delete 2>/dev/null
-find ~/.claude/paste-cache     -type f -mtime +N -delete 2>/dev/null
-find ~/.claude/telemetry       -type f -mtime +$((N*2)) -delete 2>/dev/null
-find ~/.claude/tasks -mindepth 1 -maxdepth 1 -type d -mtime +N -exec rm -rf {} +
-find ~/.claude/file-history -mindepth 1 -maxdepth 1 -type d -empty -delete
-ls -1t ~/.claude/backups/.claude.json.backup.* 2>/dev/null | tail -n +4 | xargs -r rm -f
-find ~ -maxdepth 1 -name ".claude.json.tmp.*" -mtime +7 -delete 2>/dev/null
+```powershell
+$n = if ($config.transient_state_max_age_days) { [int]$config.transient_state_max_age_days } else { 30 }
+foreach ($name in 'shell-snapshots', 'session-env', 'paste-cache') {
+    Remove-Aged -Root "$HOME/.claude/$name" -Days $n
+}
+Remove-Aged -Root "$HOME/.claude/telemetry" -Days (2 * $n)
+Remove-Aged -Root "$HOME/.claude/tasks" -Days $n -TopLevelFolders
+Get-ChildItem -LiteralPath "$HOME/.claude/backups" -Filter '.claude.json.backup.*' -File -Force -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -Skip 3 |
+    ForEach-Object { Invoke-SafeDelete -Path $_.FullName -Exempt }
+Get-ChildItem -LiteralPath $HOME -Filter '.claude.json.tmp.*' -File -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } |
+    ForEach-Object { Invoke-SafeDelete -Path $_.FullName -Exempt }
+Remove-EmptyFolders -Root "$HOME/.claude/session-env"
 ```
 
-Plans are user history: list `~/.claude/plans/*.md` older than N days with
-dates. R rule.
+`~/.claude/file-history` holds the edit history of past sessions, so it is not
+exempt: list the files older than N days with sizes and dates, and delete them
+only through a plan item after the R rule. Plans are user history: list
+`~/.claude/plans/*.md` older than N days with dates. R rule.
 
 ## 2.10 Dead files and orphans (report, then R rule)
 
@@ -153,12 +193,18 @@ after the R rule. If a path is a link, remove the link only, with
 
 Exempt (regenerable):
 
-```bash
-rm -rf "$APPDATA/Claude/Cache"/* "$APPDATA/Claude/Code Cache"/* "$APPDATA/Claude/GPUCache"/* 2>/dev/null
-find "$APPDATA/Claude/logs" -type f -mtime +30 -delete 2>/dev/null
-rm -rf "$LOCALAPPDATA/npm-cache/_cacache" "$LOCALAPPDATA/npm-cache/_npx" 2>/dev/null
-rm -rf "$LOCALAPPDATA/npm-cache/_logs"/* 2>/dev/null
-rm -rf "$APPDATA/npm-cache"/* 2>/dev/null
+```powershell
+$contents = "$env:APPDATA/Claude/Cache", "$env:APPDATA/Claude/Code Cache", "$env:APPDATA/Claude/GPUCache",
+    "$env:LOCALAPPDATA/npm-cache/_logs", "$env:APPDATA/npm-cache"
+foreach ($root in $contents) {
+    if ((Get-PathState -Path $root) -ne 'present') { continue }
+    Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue |
+        ForEach-Object { Invoke-SafeDelete -Path $_.FullName -Exempt }
+}
+foreach ($path in "$env:LOCALAPPDATA/npm-cache/_cacache", "$env:LOCALAPPDATA/npm-cache/_npx") {
+    Invoke-SafeDelete -Path $path -Exempt
+}
+Remove-Aged -Root "$env:APPDATA/Claude/logs" -Days 30
 ```
 
 R rule (large, costly to regenerate): `$APPDATA/Claude/vm_bundles/`.
@@ -182,8 +228,16 @@ directories older than `config.temp_dir_max_age_days` (default 7) from the
 candidate temp roots (`$LOCALAPPDATA/Temp`, and `$LOCALAPPDATA/Temp/claude`
 under Claude Code):
 
-```bash
-find "$LOCALAPPDATA/Temp" "$LOCALAPPDATA/Temp/claude" -maxdepth 1 -type d -name "<glob>" -mtime +N -exec rm -rf {} + 2>/dev/null
+```powershell
+$n = if ($config.temp_dir_max_age_days) { [int]$config.temp_dir_max_age_days } else { 7 }
+$cutoff = (Get-Date).AddDays(-$n)
+foreach ($root in "$env:LOCALAPPDATA/Temp", "$env:LOCALAPPDATA/Temp/claude") {
+    foreach ($glob in @($config.temp_dir_globs)) {
+        Get-ChildItem -LiteralPath $root -Directory -Filter $glob -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -lt $cutoff } |
+            ForEach-Object { Invoke-SafeDelete -Path $_.FullName -Exempt }
+    }
+}
 ```
 
 The age guard protects directories an active session may still use.

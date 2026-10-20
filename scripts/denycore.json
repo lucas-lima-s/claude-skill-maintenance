@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "protected": [
+    {"id": "windows-installer", "path": "%SystemRoot%\\Installer", "scope": "tree"},
+    {"id": "package-cache", "path": "%ProgramData%\\Package Cache", "scope": "tree"},
+    {"id": "windows-apps", "path": "%ProgramFiles%\\WindowsApps", "scope": "tree"},
+    {"id": "windows-apps", "path": "%ProgramW6432%\\WindowsApps", "scope": "tree"},
+    {"id": "system-volume-information", "path": "%SystemDrive%\\System Volume Information", "scope": "tree"},
+    {"id": "system-root", "path": "%SystemRoot%", "scope": "tree"},
+    {"id": "profile-root", "path": "%USERPROFILE%", "scope": "root"},
+    {"id": "local-app-data", "path": "%LOCALAPPDATA%", "scope": "root"},
+    {"id": "roaming-app-data", "path": "%APPDATA%", "scope": "root"},
+    {"id": "program-data", "path": "%ProgramData%", "scope": "root"},
+    {"id": "program-files", "path": "%ProgramFiles%", "scope": "root"},
+    {"id": "program-files", "path": "%ProgramW6432%", "scope": "root"},
+    {"id": "program-files-x86", "path": "%ProgramFiles(x86)%", "scope": "root"}
+  ],
+  "secret_names": [
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".netrc",
+    "Login Data*",
+    "Cookies*",
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "id_rsa*",
+    "id_ed25519*",
+    "credentials*"
+  ]
+}

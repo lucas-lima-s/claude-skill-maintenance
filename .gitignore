@@ -28,5 +28,9 @@ Thumbs.db
 
 # Runtime config and local data (never publish machine-specific values)
 config/maintenance.json
-data/
+config/catalog.local.json
+data/*
+data/repos.json
+!data/repos.example.json
+!data/.gitkeep
 !config/maintenance.example.json

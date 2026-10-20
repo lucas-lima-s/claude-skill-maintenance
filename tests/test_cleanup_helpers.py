@@ -1,0 +1,215 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts" / "cleanup_helpers.ps1"
+
+pytestmark = [
+    pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh is not installed"),
+    pytest.mark.skipif(sys.platform != "win32", reason="needs Windows"),
+]
+
+
+def ps_quote(value: Path | str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def run_helper(body: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["pwsh", "-NoProfile", "-Command", f". {ps_quote(SCRIPT)}; {body}"],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(ROOT),
+    )
+
+
+def json_output(result: subprocess.CompletedProcess):
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def test_helper_dot_sources_every_module():
+    names = (
+        "Test-DenyPath",
+        "Get-PathState",
+        "New-CleanupPlan",
+        "Assert-PlanItemUnchanged",
+        "Get-AllocatedSize",
+        "Move-ToQuarantine",
+        "Restore-Quarantine",
+        "Get-PathLocker",
+        "Invoke-SafeDelete",
+    )
+    quoted = ",".join(ps_quote(name) for name in names)
+    result = run_helper(
+        f"$missing = @({quoted} | Where-Object {{ -not (Get-Command $_ -ErrorAction SilentlyContinue) }}); "
+        "ConvertTo-Json -InputObject $missing -Compress"
+    )
+    assert json_output(result) == []
+
+
+def test_protected_paths_match_on_boundaries_and_globs(tmp_path):
+    keep = tmp_path / "keep"
+    config = tmp_path / "maintenance.json"
+    config.write_text(
+        json.dumps({"drives": ["C"], "protected_paths": [str(keep), str(tmp_path / "scratch_*"), "C:/Users/<other>"]}),
+        encoding="utf-8",
+    )
+    paths = {
+        "keep": str(keep),
+        "inside": str(keep / "a" / "b.txt"),
+        "sibling": str(tmp_path / "keeper"),
+        "glob": str(tmp_path / "scratch_2026" / "x"),
+        "glob_bare": str(tmp_path / "scratch"),
+        "forward": str(keep).replace("\\", "/") + "/a",
+        "placeholder": "C:/Users/<other>/x",
+        "plain": str(tmp_path / "plain" / "file.txt"),
+    }
+    paths_file = tmp_path / "paths.json"
+    paths_file.write_text(json.dumps(paths), encoding="utf-8")
+    body = (
+        f"Import-MaintenanceConfig -Path {ps_quote(config)} | Out-Null; "
+        f"$paths = Get-Content -Raw -LiteralPath {ps_quote(paths_file)} | ConvertFrom-Json; "
+        "$out = [ordered]@{}; "
+        "foreach ($p in $paths.PSObject.Properties) { $out[$p.Name] = Test-ProtectedPath $p.Value }; "
+        "ConvertTo-Json -InputObject $out -Compress"
+    )
+    assert json_output(run_helper(body)) == {
+        "keep": True,
+        "inside": True,
+        "sibling": False,
+        "glob": True,
+        "glob_bare": False,
+        "forward": True,
+        "placeholder": True,
+        "plain": False,
+    }
+
+
+def test_safe_delete_requires_a_plan_item_or_exempt(tmp_path):
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "f.txt").write_text("x", encoding="utf-8")
+    result = run_helper(f"(Invoke-SafeDelete -Path {ps_quote(victim)}).Status")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "NO-PLAN"
+    assert (victim / "f.txt").exists()
+    result = run_helper(f"(Invoke-SafeDelete -Path {ps_quote(victim)} -Exempt).Status")
+    assert result.stdout.strip() == "removed"
+    assert not victim.exists()
+
+
+def test_safe_delete_follows_the_plan_and_refuses_drift_and_other_paths(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    other = tmp_path / "other"
+    for folder in (first, second, other):
+        folder.mkdir()
+        (folder / "data.bin").write_bytes(b"x" * 64)
+    plan_file = tmp_path / "plan.json"
+    items = (
+        f"@(@{{ id = 'a'; path = {ps_quote(first)}; action = 'delete'; recovery = 'regenerable' }}, "
+        f"@{{ id = 'b'; path = {ps_quote(second)}; action = 'delete'; recovery = 'regenerable' }})"
+    )
+    body = (
+        f"$plan = New-CleanupPlan -Path {ps_quote(plan_file)} -Items {items}; "
+        f"[IO.File]::WriteAllBytes({ps_quote(second / 'data.bin')}, [byte[]](1..200)); "
+        "$results = [ordered]@{ "
+        f"drift = (Invoke-SafeDelete -Path {ps_quote(second)} -Plan $plan -ItemId 'b'); "
+        f"wrong_path = (Invoke-SafeDelete -Path {ps_quote(other)} -Plan $plan -ItemId 'a'); "
+        f"no_item = (Invoke-SafeDelete -Path {ps_quote(first)} -Plan $plan); "
+        f"unknown_item = (Invoke-SafeDelete -Path {ps_quote(first)} -Plan $plan -ItemId 'zzz'); "
+        f"good = (Invoke-SafeDelete -Path {ps_quote(first)} -Plan $plan -ItemId 'a') }}; "
+        "$summary = [ordered]@{}; "
+        "foreach ($k in $results.Keys) { $summary[$k] = @($results[$k].Status, $results[$k].Reason) }; "
+        "ConvertTo-Json -InputObject $summary -Compress"
+    )
+    summary = json_output(run_helper(body))
+    assert summary["drift"][0] == "REFUSED"
+    assert "size-changed" in summary["drift"][1]
+    assert summary["wrong_path"][0] == "REFUSED"
+    assert summary["no_item"] == ["REFUSED", "item-id-required"]
+    assert summary["unknown_item"][0] == "REFUSED"
+    assert summary["good"][0] == "removed"
+    assert not first.exists()
+    assert second.exists()
+    assert other.exists()
+
+
+def test_safe_delete_refuses_deny_core_paths_even_when_exempt(tmp_path):
+    secret = tmp_path / ".ssh"
+    secret.mkdir()
+    (secret / "id_rsa").write_text("x", encoding="utf-8")
+    repo_internal = tmp_path / "repo" / ".git"
+    repo_internal.mkdir(parents=True)
+    body = (
+        "$r = [ordered]@{ "
+        f"secret = (Invoke-SafeDelete -Path {ps_quote(secret)} -Exempt).Reason; "
+        f"git = (Invoke-SafeDelete -Path {ps_quote(repo_internal)} -Exempt).Status; "
+        "profile = (Invoke-SafeDelete -Path $env:USERPROFILE -Exempt).Reason; "
+        "system = (Invoke-SafeDelete -Path $env:SystemRoot -Exempt).Status }; "
+        "ConvertTo-Json -InputObject $r -Compress"
+    )
+    assert json_output(run_helper(body)) == {
+        "secret": "secret-shape",
+        "git": "PROTECTED",
+        "profile": "profile-root",
+        "system": "PROTECTED",
+    }
+    assert (secret / "id_rsa").exists()
+    assert repo_internal.exists()
+
+
+def test_safe_delete_reports_unverifiable_state_as_doubt_not_absent(tmp_path):
+    body = (
+        "$script:PathAttributeProvider = { param($p) throw [System.IO.IOException]::new('simulated') }; "
+        f"(Invoke-SafeDelete -Path {ps_quote(tmp_path / 'ghost')} -Exempt).Status"
+    )
+    result = run_helper(body)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "unknown"
+
+
+def test_safe_delete_never_deletes_through_a_junction_inside_a_tree(tmp_path):
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep", encoding="utf-8")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "own.txt").write_text("own", encoding="utf-8")
+    created = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(tree / "link"), str(target)], capture_output=True, text=True, check=False
+    )
+    if created.returncode != 0:
+        pytest.skip("cannot create a junction here")
+    result = run_helper(f"(Invoke-SafeDelete -Path {ps_quote(tree)} -Exempt).Status")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (target / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_remove_empty_folders_keeps_protected_and_non_empty_directories(tmp_path):
+    root = tmp_path / "sweep"
+    (root / "a" / "b" / "c").mkdir(parents=True)
+    (root / "keep" / "inner").mkdir(parents=True)
+    (root / "keep" / "inner" / "f.txt").write_text("x", encoding="utf-8")
+    (root / "repo" / ".git").mkdir(parents=True)
+    result = run_helper(f"Remove-EmptyFolders -Root {ps_quote(root)}")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "removed under" in result.stdout
+    assert not (root / "a").exists()
+    assert (root / "keep" / "inner" / "f.txt").exists()
+    assert (root / "repo" / ".git").exists()
+
+
+def test_remove_empty_folders_skips_a_missing_root_silently(tmp_path):
+    result = run_helper(f"Remove-EmptyFolders -Root {ps_quote(tmp_path / 'nope')}")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == ""

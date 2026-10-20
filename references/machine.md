@@ -4,10 +4,13 @@ Read `SKILL.md` first. These scopes operate outside the agent folders. They
 never invoke CCleaner or any third-party cleaner; every category is plain
 PowerShell. Dot-source `scripts/cleanup_helpers.ps1` for the safe primitives
 (`Invoke-SafeDelete`, `Measure-Recovery`, `Remove-EmptyFolders`,
-`Get-CloudOnlyState`, `Test-ProtectedPath`, `Get-PathLocker`), then call
-`Import-MaintenanceConfig`. When it returns `$null` (no
+`Get-CloudOnlyState`, `Test-ProtectedPath`, `Get-PathLocker`, plus the denial
+core, the plan, the measurement and the quarantine functions it loads), then
+call `Import-MaintenanceConfig`. When it returns `$null` (no
 `config/maintenance.json`), every scope in this file reports
-`<scope>: not configured, see SETUP.md` and stops.
+`<scope>: not configured, see SETUP.md` and stops. The `docker` and `optimize`
+scopes have their own files, `references/docker.md` and
+`references/optimize.md`.
 
 ## Cross-cutting rules
 
@@ -19,10 +22,36 @@ PowerShell. Dot-source `scripts/cleanup_helpers.ps1` for the safe primitives
   deletes can be silently suppressed by an agent sandbox. Check the free-space
   delta or attribute change after each operation; never trust a silent
   success. See `SKILL.md`, "Agent portability", for how each agent runs these.
-- **Deletion primitive:** `Invoke-SafeDelete`. It runs `Remove-Item`, then
-  falls back to `[FsSafe]::DeleteTree`, which never follows a junction or
-  symlink into its target. Never use `cmd /c rd` (hangs, orphans `cmd`). If it
-  reports `LEFT`, a handle holds the path. Rationale: `docs/design-notes.md`.
+- **Deletion primitive:** `Invoke-SafeDelete`, the only way this skill deletes.
+  It needs `-Exempt` (the steps marked exempt) or a plan item
+  (`-Plan <plan> -ItemId <id>`, where the plan comes from `New-CleanupPlan`: one
+  line per path with size, last write and recovery class, hashed; the helper
+  refuses when the plan or an item changed, and the `irrecoverable` class never
+  executes in this version). Without either it answers `NO-PLAN` and deletes
+  nothing. Before every deletion it runs the denial core (`Test-DenyPath`): other
+  accounts' profiles, the profile root, system roots, `Windows\Installer`,
+  `Package Cache`, `WindowsApps`, secret shapes, a live reparse point in the
+  path and names with a trailing dot or space are refused as `PROTECTED`; the
+  config only adds protections. The state of the path comes from
+  `Get-PathState`: `absent` is a skip, but `denied` or `unverifiable` answers
+  `unknown` (doubt), never `absent`. A tree is removed without following any
+  junction or symlink into its target (a link is removed as a link). Never use
+  `cmd /c rd` (hangs, orphans `cmd`). If it reports `LEFT`, a handle holds the
+  path. Rationale: `docs/design-notes.md`.
+- **Moving instead of deleting:** `Move-ToQuarantine` copies, verifies against an
+  inventory, writes a JSONL receipt and only then removes the origin; the
+  destination must be another volume (the same volume is refused), cloud
+  placeholders and secret-shaped files inside are refused, and
+  `Restore-Quarantine` reverses it from the receipt.
+- **Closed action list (every scope):** the only destructive actions are the
+  helper to delete or move; `git branch -d` (and the `-D` exception of
+  `references/projects.md`, step 5b) after the predicate and a verified bundle;
+  `docker rmi` and `docker volume rm` for identifiers of an approved plan;
+  `docker builder prune` with an age filter and a before-and-after report; and
+  the registry removal of Phase 11. Anything else that deletes, rewrites
+  permissions or ownership, wipes free space, prunes collectively or stops a
+  virtualization service is outside the list and is never run, however a
+  reference or a tool suggests it; `SKILL.md` names the excluded commands.
 - **Locked paths** ("Access denied" on rename, move or delete): almost always
   an open handle, not permissions. Confirm by renaming a sibling temp dir.
   `Get-PathLocker <path>` lists the holders. Usual suspects, all respawning on
@@ -42,7 +71,7 @@ PowerShell. Dot-source `scripts/cleanup_helpers.ps1` for the safe primitives
 Root-junk sweep on the drives in `config.drives`, matching
 `config.root_junk_names`. Driver and peripheral logs and temp only, never
 driver binaries or stores. `config.scratch_root`: remove items older than
-`config.scratch_max_age_days` (default 45), keeping anything recent and any
+`config.scratch_max_age_days` (default 30), keeping anything recent and any
 active working dir; skip when `config.scratch_root` is unset. SRU and usage
 reports: report-only. Every deletion list goes through the R rule.
 
@@ -67,9 +96,29 @@ disabled but live system accounts with scheduled tasks bound to their SID.
 Regenerable dev caches (exempt from the R rule when the owning tool is not
 running): pip, npm `_cacache`/`_npx`, yarn/pnpm store, NuGet, Gradle, Maven,
 Cargo, Go module cache, Cypress, Playwright (`ms-playwright`), `.sonarlint`,
-`.cache` subdirs. JetBrains: keep the current IDE version, list stale version
-dirs (R rule). `docker system prune` / `docker builder prune` need the R rule
-and a running engine.
+`.cache` subdirs. Also in this phase, each only when its owner is not running
+and its path is not one a package manager reports as its own store:
+
+- `.turbo` build caches inside repositories (older than a week, repository not
+  active);
+- `.sonarlint` analyzer caches and downloaded analyzers;
+- `puccinialin` and other cache folders that tools create next to their
+  installers;
+- the Cypress binary cache (`Cypress`);
+- the `pre-commit` environment cache (repositories re-create their hook
+  environments on the next run);
+- the graphics shader cache `NVIDIA\DXCache` and similar per-vendor `DXCache`
+  folders under `LocalLow` or `Local` (regenerated by the driver);
+- `CachedExtensionVSIXs` of VS Code style editors (downloaded packages of
+  extensions that are already installed);
+- old IDE versions: JetBrains keeps the current IDE version and lists every
+  stale version directory under its caches, config and log roots (R rule);
+  an older release of any other IDE is listed the same way.
+
+Tool runtime folders that are not proven to be caches (an agent runtime, a
+virtual-environment folder owned by a tool such as a dependency manager) are
+`review`, never exempt. Docker is not handled in this phase: it belongs to the
+`docker` scope, which removes by identifier and never with a collective prune.
 
 Relocation needs the R rule and a configured target: with
 `config.spillover_drive`, set user-scope `NUGET_PACKAGES`, `GRADLE_USER_HOME`,
@@ -81,14 +130,94 @@ back.
 
 ## Phase 6: `appdata`
 
-Build one map of installed apps (Uninstall keys with a present
-`InstallLocation` plus running processes). Candidates are `$LOCALAPPDATA` /
-`$APPDATA` folders whose owner is neither installed nor running. Electron
-caches (`Cache`, `Code Cache`, `GPUCache`) of installed apps are exempt,
-except a communication client's local store. Before listing any app or game
-data folder, scan it for save data (`Saves`, `SaveGames`, `*.sav`, profile
-DBs); a save with an unknown owner goes to the cold save archive, never
-deletion. R rule for the candidate list.
+Read `references/discovery.md` first: it defines the evidence required, the
+rejection rule and the verdicts. Candidates are direct children of the current
+user's `$LOCALAPPDATA`, `$APPDATA`, `LocalLow` and of ProgramData whose owner is
+neither installed nor running. The decision is made by the pure function
+`classify_residue` in `scripts/owner.py`; this phase only collects its facts.
+
+**Cross-check algorithm.** For every folder, collect each source below as its
+own collector and record its status (`ok`, `failed`, `partial`, `denied`). A
+collector that did not finish cleanly makes the folder `unknown`, never a
+candidate.
+
+1. **Uninstall entries** (machine, user and 32-bit views): match the folder by
+   exact name, by name prefix, and by the paths inside `DisplayIcon`,
+   `UninstallString`, `ModifyPath` and `InstallLocation`. A prefix match alone
+   only downgrades to `review`.
+2. **Program Files** (both views) and per-user `Programs`: a folder of the same
+   vendor or product name is an owner.
+3. **Store packages** by package family. Enumerating other accounts' packages
+   needs admin; without it the answer is `unchecked`, which yields `review`.
+4. **Services**, including auto-start services and kernel drivers: the image
+   path or the service name points into the folder.
+5. **Scheduled tasks and shortcuts** (Start Menu, Desktop, Startup): they
+   protect the folder only while their target exists; a task or shortcut whose
+   target is gone is a signal of residue, not an owner.
+6. **Running processes**: image path or working directory inside the folder.
+   Whatever an explorer reported as "in use" is re-checked here; without a
+   process, service, package or Uninstall entry as proof, it counts for
+   nothing.
+7. **Tool paths**: ask each tool for its own paths (npm prefix and cache, pnpm
+   store, pip cache, NuGet locals, Gradle user home). These are never residue.
+8. **References**: user and machine environment variables, `PATH`, registry
+   values and the configuration of tools and IDEs, read as data.
+9. **Links**: live junction or symlink (never deleted), broken link (only the
+   link is removed), hardlink (left in place and reported).
+10. **Shared roots**: ProgramData and Program Files are shared with other
+    accounts; without proof that no other account depends on the folder it stays
+    `unknown`. Another account's profile is never touched.
+
+Feed the facts to `classify_residue` (`"$SKILLS_PYTHON" "<skill-dir>/scripts/owner.py"`
+takes the facts as JSON on stdin or from a file). Only `candidate` goes to the deletion list;
+`review` and `unknown` go to the user as questions, per `discovery.md`. A folder
+whose owner is installed but idle for `config.stale_owner_days` goes to the
+"installed owner, idle" band: informational, never a candidate.
+
+**System folders ignored** (never classified as residue; also passed as
+`public_windows_folder_list`): under AppData, `Microsoft`, `Packages`, `Temp`,
+`Programs`, `Comms`, `ConnectedDevicesPlatform`, `D3DSCache`, `Publishers`,
+`PlaceholderTileLogoFolder` and `VirtualStore`; under ProgramData, `Microsoft`,
+`Package Cache`, `Packages`, `regid.*`, `SoftwareDistribution`, `USOShared`,
+`USOPrivate` and `ssh`. Windows Installer storage and `WindowsApps` are never
+touched.
+
+**Orphaned updater folders:** `*-updater`, `*Updater` and similar folders whose
+application has no owner under the algorithm above are candidates like any other
+folder. When the application is installed, only the oldest superseded installers
+inside the updater folder are listed, keeping the newest one.
+
+The caches of installed apps (Chromium and Electron families, updater
+leftovers, extension downloads) belong to the `app-residue` scope below, not to
+this one. Before listing any app or
+game data folder, scan it for save data (`Saves`, `SaveGames`, `*.sav`,
+profile DBs); a save with an unknown owner goes to the cold save archive, never
+deletion. A path with the shape of a secret (`.ssh`, `.aws`, `Login Data`,
+`Cookies`, `.env`, `*.pem`, `*.key`) is counted and never opened, copied or
+planned. R rule for the candidate list.
+
+## Phase 6b: `app-residue`
+
+Regenerable leftovers of applications that are installed. It is driven by the
+catalog (`references/catalog.md`: `config/catalog.json` plus the gitignored
+`config/catalog.local.json`), never by guesses, and it only nominates entries
+with status `verified`; a `draft` or stale entry is reported, not a candidate.
+
+- Chromium and Electron families: only `Cache`, `Code Cache`, `GPUCache`,
+  `Service Worker\CacheStorage`, crash folders and logs, each with its age
+  guard. The profile folder itself, local storage, IndexedDB, sessions and
+  cookies are never touched, and a communication client's local message store
+  is never a candidate.
+- `*-updater` folders: when the application is installed, only superseded
+  installers inside them, keeping the newest one.
+- Extension downloads of editors (`CachedExtensionVSIXs`) whose extension is
+  already installed.
+
+A match becomes a candidate only when every file in it is older than the entry's
+`minAgeDays`, the owning program is not running (`ownerCheck`), nothing was
+unreadable and no link sits inside. Candidates go to the plan and the R rule
+(entries marked `exempt` appear in the summary and use `-Exempt`). A candidate
+whose evidence is `unknown` is a question for the user, per `discovery.md`.
 
 ## Phase 7: `games`
 
@@ -111,9 +240,9 @@ Analyze from a metadata snapshot CSV (`Get-ChildItem -Recurse | Export-Csv`
 of FullName, Length, Attributes) so nothing hydrates. Candidate duplicates are
 same relative name and size; confirm byte identity with
 `"$SKILLS_PYTHON" "<skill-dir>/scripts/dedup_sha256.py"` and only when both
-copies are local (`Offline` absent). Delete redundant copies with local
-`Remove-Item` while the client runs, so they go to the cloud Recycle Bin, in
-batches under the R rule, verifying sync after each. Dehydration
+copies are local (`Offline` absent). Delete redundant copies locally with
+`Invoke-SafeDelete` through plan items while the client runs, so they go to the
+cloud Recycle Bin, in batches under the R rule, verifying sync after each. Dehydration
 (`attrib +U -P`) on cold, already-uploaded files, R rule per batch.
 
 ## Phase 9: `cold-storage`
@@ -134,10 +263,25 @@ user has named the roots.
 
 ## Phase 11: `registry`
 
-Report-only by default. Back up first (`reg export` of Uninstall, Run,
-RunOnce, App Paths; `bcdedit /export` for BCD). Detect Uninstall entries whose
-quote-stripped `InstallLocation` is missing, Run/RunOnce pointing to a missing
-exe, broken App Paths, orphan BCD entries (delete the osloader and its device
-options entry together), and orphan `Software\<vendor>` keys left by an app
-removed earlier in the same run. Present findings one by one with explicit
-approval per key. Never touch system, driver or runtime keys.
+Detection is report-only. The skill also removes a key, but only under the R
+rule, one key at a time, after its own export:
+
+1. Back up first (`reg export` of the exact key to a file outside the target,
+   `bcdedit /export` for BCD) and confirm the export file exists and is not
+   empty.
+2. Detect Uninstall entries whose quote-stripped `InstallLocation` is missing,
+   Run/RunOnce pointing to a missing exe, broken App Paths, orphan BCD entries
+   (delete the osloader and its device options entry together), and orphan
+   `Software\<vendor>` keys left by an app removed earlier in the same run.
+3. Present each finding with its key, value data and the export path, and ask
+   for approval of that single key. Removal is `reg delete <key> /f` of exactly
+   the approved key, never a parent, never a wildcard, and never a batch.
+4. Verify the key is gone and note the export path in the report, which is how
+   the key is restored (`reg import`).
+
+Never touch system, driver or runtime keys, and never anything under
+`HKLM\SYSTEM`, the Windows or driver stores, or a runtime's registration. Never
+ask for elevation and never take ownership of a key or change its permissions to
+get past an access error: an access-denied key is reported and left alone, and a
+step that needs administrator rights is `not covered` unless the session is
+already elevated.

@@ -38,14 +38,18 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path 'scripts/cleanup_helpers.ps1'),
-            [ref]$tokens,
-            [ref]$errors
-          )
-          if ($errors.Count) {
-            $errors | ForEach-Object { $_.Message }
-            exit 1
+          $failed = $false
+          foreach ($script in Get-ChildItem -Path scripts -Filter *.ps1) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              $script.FullName,
+              [ref]$tokens,
+              [ref]$errors
+            )
+            if ($errors.Count) {
+              $errors | ForEach-Object { "$($script.Name): $($_.Message)" }
+              $failed = $true
+            }
           }
+          if ($failed) { exit 1 }

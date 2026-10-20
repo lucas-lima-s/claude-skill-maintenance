@@ -1,0 +1,6 @@
+{
+  "repos": [
+    "<absolute-path-to-repo-a>",
+    "<absolute-path-to-repo-b>"
+  ]
+}

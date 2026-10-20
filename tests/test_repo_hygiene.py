@@ -132,18 +132,50 @@ def test_no_secret_shapes():
     assert not hits, f"secret-shaped strings found in: {hits}"
 
 
+REQUIRED_SCANNED = (
+    "references/discovery.md",
+    "references/catalog.md",
+    "references/docker.md",
+    "references/optimize.md",
+    "config/catalog.json",
+    "config/maintenance.example.json",
+    "data/repos.example.json",
+    "scripts/denycore.json",
+)
+
+
 def test_no_portuguese_prose_in_docs():
     hits = []
-    for name in ("SKILL.md", "SETUP.md", "README.md"):
+    names = ["SKILL.md", "SETUP.md", "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "docs/design-notes.md"]
+    names += [f"references/{path.name}" for path in sorted((ROOT / "references").glob("*.md"))]
+    names = [name for name in names if name != "references/output-template.md"]
+    for name in names + ["config/catalog.json"]:
         path = ROOT / name
         text = read_text(path)
         if text and PORTUGUESE_PATTERN.search(text):
             hits.append(path)
-    design_notes = ROOT / "docs" / "design-notes.md"
-    text = read_text(design_notes)
-    if text and PORTUGUESE_PATTERN.search(text):
-        hits.append(design_notes)
     assert not hits, f"Portuguese prose found in: {hits}"
+
+
+def test_the_hygiene_scan_covers_the_new_references_and_data_files():
+    scanned = {path.relative_to(ROOT).as_posix() for path in iter_repo_files()}
+    for name in REQUIRED_SCANNED:
+        assert name in scanned, f"{name} is not covered by the hygiene scan"
+
+
+def test_denylist_mechanism_flags_a_term_in_any_scanned_file(monkeypatch):
+    monkeypatch.setenv(DENYLIST_ENV, "zz-canary-term")
+    monkeypatch.setenv(DENYLIST_REGEX_ENV, "")
+    pattern = load_denylist()
+    assert pattern is not None
+    assert pattern.search("a line with ZZ-CANARY-TERM inside")
+    assert not pattern.search("a clean line")
+
+
+def test_denylist_gate_is_active_when_a_local_file_exists():
+    if not LOCAL_DENYLIST.is_file():
+        pytest.skip("no local deny-list on this machine")
+    assert load_denylist() is not None
 
 
 def test_no_roadmap_file():
@@ -176,5 +208,29 @@ def test_no_pycache_or_runtime_config_tracked():
     tracked = result.stdout.splitlines()
     assert not any("__pycache__" in f or f.endswith((".pyc", ".pyo")) for f in tracked)
     assert "config/maintenance.json" not in tracked
-    assert not any(f.startswith("data/") for f in tracked)
+    assert "config/catalog.local.json" not in tracked
+    assert "data/repos.json" not in tracked
+    assert "hygiene.local.toml" not in tracked
+    assert {f for f in tracked if f.startswith("data/")} <= {"data/repos.example.json", "data/.gitkeep"}
     assert "config/maintenance.example.json" in tracked
+
+
+def test_local_runtime_files_are_gitignored():
+    for name in ("config/maintenance.json", "config/catalog.local.json", "data/repos.json", "hygiene.local.toml"):
+        result = subprocess.run(
+            ["git", "-C", str(ROOT), "check-ignore", "-q", name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode == 128:
+            pytest.skip("not a git repository")
+        assert result.returncode == 0, f"{name} must be gitignored"
+    for name in ("data/repos.example.json", "config/maintenance.example.json"):
+        result = subprocess.run(
+            ["git", "-C", str(ROOT), "check-ignore", "-q", name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 1, f"{name} must not be gitignored"
