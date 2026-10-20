@@ -9,7 +9,9 @@ import os
 import re
 import sys
 import tempfile
+from fnmatch import fnmatchcase
 from pathlib import Path
+from typing import Any
 
 SCHEMA_VERSION = 1
 SCOPES = ("appdata", "app-residue", "docker", "report", "worktrees", "branches", "optimize")
@@ -35,6 +37,7 @@ PENDING_STATUSES = frozenset({"review", "unknown", "decision", "approved_blocked
 USER_DECISIONS = ("approved", "kept")
 EVIDENCE_STATES = ("ok", "unknown")
 APPLIED_RESULTS = frozenset({"deleted", "moved", "quarantined"})
+MOVED_RESULTS = frozenset({"moved", "quarantined"})
 DEFAULT_TOLERANCE_PERCENT = 10.0
 DEFAULT_TOLERANCE_BYTES = 256 * 1024 * 1024
 DIFF_FIELDS = (
@@ -56,14 +59,65 @@ DIFF_FIELDS = (
 )
 HASH_KEYS = ("code", "catalog", "config", "criteria")
 REDACTED_PATH = "<redacted: secret-shaped path>"
-SECRET_SHAPES = re.compile(
-    r"(^|[\\/])(\.ssh|\.aws|\.gnupg|login data|cookies|\.env(\.[^\\/]*)?)([\\/]|$)|\.(pem|key|pfx|p12)$",
-    re.IGNORECASE,
+DENYCORE_PATH = Path(__file__).resolve().parent / "denycore.json"
+SECRET_FLOOR = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".azure",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".git-credentials",
+    ".vault-token",
+    ".docker/config.json",
+    ".my.cnf",
+    "hosts.yml",
+    ".credentials*",
+    "credentials*",
+    "credentials.env*",
+    "credentials.json",
+    "login data",
+    "login data*",
+    "cookies",
+    "cookies*",
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.ppk",
+    "*.p8",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "*.kdbx",
+    "*.token",
+    "*.tfvars",
+    "terraform.tfvars",
+    "*.ovpn",
+    "id_rsa",
+    "id_rsa*",
+    "id_dsa*",
+    "id_ecdsa*",
+    "id_ed25519",
+    "id_ed25519*",
+    "secrets.json",
+    "secrets.*.json",
+    "service-account*.json",
+    "wallet.dat",
 )
+TOKEN_PATTERN = re.compile(r"[^\s;,|<>\"'()\[\]{}=]+")
+PHRASE_TAIL = r"[^\s;,|<>\"'()\[\]{}=\\/]*"
+PATH_SPLIT = re.compile(r"[\\/]+")
+ABSOLUTE_PATH = re.compile(r"^([A-Za-z]:[\\/]|[\\/])")
 DRIVE_PREFIX = re.compile(r"^([A-Za-z]):")
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 REPORT_NAMES = ("report.md", "report.json")
-HASHED_SUFFIXES = (".py", ".ps1", ".json", ".md", ".toml")
+HASH_SKIPPED_DIRS = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".git"})
+HASH_SKIPPED_SUFFIXES = (".pyc", ".pyo")
 
 
 def canonical_scope(name):
@@ -140,6 +194,91 @@ def as_optional_text(value):
     return text if text else None
 
 
+def load_secret_shapes(path=None):
+    shapes = {name.casefold() for name in SECRET_FLOOR}
+    try:
+        data = json.loads(Path(path or DENYCORE_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return tuple(sorted(shapes))
+    names = data.get("secret_names") if isinstance(data, dict) else None
+    if isinstance(names, list):
+        shapes.update(name.replace("\\", "/").casefold() for name in names if isinstance(name, str) and name.strip())
+    return tuple(sorted(shapes))
+
+
+def segment_aliases(segment):
+    forms = {segment, segment.rstrip(". ")}
+    for piece in segment.split(":"):
+        forms.add(piece)
+        forms.add(piece.rstrip(". "))
+    return {form for form in forms if form}
+
+
+def path_is_secret_shaped(text, shapes):
+    segments = [segment.casefold() for segment in PATH_SPLIT.split(str(text).strip()) if segment]
+    joined = "/".join(segments)
+    for shape in shapes:
+        if "/" in shape:
+            if fnmatchcase(joined, shape) or fnmatchcase(joined, "*/" + shape):
+                return True
+        elif any(fnmatchcase(form, shape) for segment in segments for form in segment_aliases(segment)):
+            return True
+    return False
+
+
+def phrase_pattern(shapes):
+    parts = []
+    for shape in shapes:
+        if " " not in shape or "/" in shape:
+            continue
+        cut = min((shape.index(mark) for mark in "*?" if mark in shape), default=len(shape))
+        literal = shape[:cut]
+        if literal.strip():
+            parts.append(re.escape(literal) + (PHRASE_TAIL if cut < len(shape) else ""))
+    return re.compile("|".join(parts), re.IGNORECASE) if parts else None
+
+
+class Redactor:
+    def __init__(self, shapes=None):
+        self.shapes = tuple(shapes) if shapes is not None else load_secret_shapes()
+        self.phrases = phrase_pattern(self.shapes)
+        self.count = 0
+
+    def is_secret(self, text):
+        if not isinstance(text, str) or not text:
+            return False
+        if path_is_secret_shaped(text, self.shapes) or (self.phrases and self.phrases.search(text)):
+            return True
+        return any(path_is_secret_shaped(token, self.shapes) for token in TOKEN_PATTERN.findall(text))
+
+    def text(self, value):
+        def replace(match):
+            if path_is_secret_shaped(match.group(0), self.shapes):
+                self.count += 1
+                return REDACTED_PATH
+            return match.group(0)
+
+        def replace_phrase(match):
+            self.count += 1
+            return REDACTED_PATH
+
+        result = self.phrases.sub(replace_phrase, value) if self.phrases else value
+        result = TOKEN_PATTERN.sub(replace, result)
+        if path_is_secret_shaped(result, self.shapes):
+            self.count += 1
+            return REDACTED_PATH
+        return result
+
+    def data(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return value if value == REDACTED_PATH else self.text(value)
+        if isinstance(value, dict):
+            return {key: self.data(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.data(item) for item in value]
+        return value
+
+
 def file_sha256(path, chunk=1 << 20):
     digest = hashlib.sha256()
     with Path(path).open("rb") as handle:
@@ -157,9 +296,9 @@ def hash_files(paths):
         elif root.is_dir():
             for item in root.rglob("*"):
                 relative = item.relative_to(root)
-                if "__pycache__" in relative.parts or not item.is_file():
+                if HASH_SKIPPED_DIRS.intersection(relative.parts) or not item.is_file():
                     continue
-                if item.suffix.lower() in HASHED_SUFFIXES:
+                if item.suffix.lower() not in HASH_SKIPPED_SUFFIXES:
                     entries.append((relative.as_posix(), item))
         else:
             raise ValueError(f"hash input not found: {root.name}")
@@ -169,7 +308,7 @@ def hash_files(paths):
     return digest.hexdigest()
 
 
-def normalize_measurements(raw, warnings):
+def normalize_measurements(raw, warnings, computed_hashes=()):
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -208,9 +347,17 @@ def normalize_measurements(raw, warnings):
     hashes = raw.get("hashes") or {}
     if not isinstance(hashes, dict):
         raise ValueError("measurements.hashes must be an object")
+    hash_values = {key: as_optional_text(hashes.get(key)) for key in HASH_KEYS}
+    hash_sources = {}
+    for key in HASH_KEYS:
+        if not hash_values[key]:
+            hash_sources[key] = "missing"
+        else:
+            hash_sources[key] = "computed" if key in computed_hashes else "declared"
     return {
         "generated_at": as_optional_text(raw.get("generated_at")),
-        "hashes": {key: as_optional_text(hashes.get(key)) for key in HASH_KEYS},
+        "hashes": hash_values,
+        "hash_sources": hash_sources,
         "admin": raw.get("admin") is True,
         "docker_available": raw.get("docker_available") is True,
         "scopes_run": scopes_run,
@@ -250,7 +397,22 @@ def is_cloud(path, explicit, cloud_roots):
     return any(is_within(normalized, root) for root in cloud_roots)
 
 
-def normalize_candidate(raw, meas, warnings):
+def scope_gap(scope, meas):
+    if scope == "report":
+        return None
+    if scope in DOCKER_SCOPES and not meas["docker_available"]:
+        return "Docker unavailable"
+    if scope in ADMIN_SCOPES and not meas["admin"]:
+        return "administrator rights missing"
+    if scope in meas["partial_scopes"]:
+        return "collector failed or partial"
+    if scope not in meas["scopes_run"]:
+        return "scope did not run"
+    return None
+
+
+def normalize_candidate(raw, meas, warnings, redactor=None):
+    redactor = redactor or Redactor()
     if not isinstance(raw, dict):
         raise ValueError("every candidate must be a JSON object")
     cid = raw.get("id")
@@ -258,8 +420,22 @@ def normalize_candidate(raw, meas, warnings):
     if not isinstance(cid, str) or not cid or not isinstance(path, str) or not path:
         raise ValueError("every candidate needs a non-empty string id and path")
     blockers = []
-    secret = bool(SECRET_SHAPES.search(path))
-    shown_path = REDACTED_PATH if secret else path
+    path_secret = path_is_secret_shaped(path, redactor.shapes)
+    text_secret = any(
+        redactor.is_secret(value)
+        for value in (
+            raw.get("kind"),
+            raw.get("rule"),
+            raw.get("batch"),
+            raw.get("result"),
+            *as_text_list(raw.get("signals")),
+            *as_text_list(raw.get("vetoes")),
+        )
+    )
+    secret = path_secret or text_secret
+    shown_path = REDACTED_PATH if path_secret else path
+    if path_secret:
+        redactor.count += 1
     if secret:
         blockers.append("secret-shaped path is only counted, never listed or planned")
     scope = canonical_scope(raw["scope"]) if raw.get("scope") else infer_scope(raw.get("kind"))
@@ -293,6 +469,9 @@ def normalize_candidate(raw, meas, warnings):
     if scope in meas["partial_scopes"]:
         evidence = "unknown"
         blockers.append("collector failed or partial, evidence forced to unknown")
+    if scope_gap(scope, meas) == "scope did not run":
+        evidence = "unknown"
+        blockers.append("scope did not run, evidence forced to unknown")
     cloud = is_cloud(path, raw.get("cloud"), meas["cloud_roots"])
     allocated = as_bytes(raw.get("allocated_bytes"), f"{cid}.allocated_bytes", warnings)
     logical = as_bytes(raw.get("logical_bytes"), f"{cid}.logical_bytes", warnings)
@@ -334,6 +513,11 @@ def normalize_candidate(raw, meas, warnings):
         "id": cid,
         "path": shown_path,
         "unit": unit_of(path, raw.get("unit")),
+        "destination_unit": (
+            normalize_unit(raw["destination_unit"])
+            if isinstance(raw.get("destination_unit"), str) and raw["destination_unit"].strip()
+            else None
+        ),
         "scope": scope,
         "kind": as_optional_text(raw.get("kind")),
         "rule": as_optional_text(raw.get("rule")),
@@ -355,10 +539,11 @@ def normalize_candidate(raw, meas, warnings):
     }
 
 
-def normalize_candidates(candidates, meas, warnings):
+def normalize_candidates(candidates, meas, warnings, redactor=None):
     if not isinstance(candidates, (list, tuple)):
         raise ValueError("candidates must be a list")
-    rows = [normalize_candidate(item, meas, warnings) for item in candidates]
+    redactor = redactor or Redactor()
+    rows = [normalize_candidate(item, meas, warnings, redactor) for item in candidates]
     seen = set()
     for row in rows:
         if row["id"] in seen:
@@ -367,7 +552,8 @@ def normalize_candidates(candidates, meas, warnings):
     return sorted(rows, key=lambda row: (row["unit"], row["path"].casefold(), row["id"]))
 
 
-def normalize_excluded(excluded, warnings):
+def normalize_excluded(excluded, warnings, redactor=None):
+    redactor = redactor or Redactor()
     if excluded is None:
         return []
     if not isinstance(excluded, (list, tuple)):
@@ -381,10 +567,13 @@ def normalize_excluded(excluded, warnings):
             warnings.append(f"excluded {raw.get('id') or 'entry'}: missing reason")
             reason = "unspecified"
         path = raw["path"]
+        secret = path_is_secret_shaped(path, redactor.shapes)
+        if secret:
+            redactor.count += 1
         rows.append(
             {
                 "id": as_optional_text(raw.get("id")),
-                "path": REDACTED_PATH if SECRET_SHAPES.search(path) else path,
+                "path": REDACTED_PATH if secret else path,
                 "unit": unit_of(path, raw.get("unit")),
                 "reason": reason,
             }
@@ -395,16 +584,11 @@ def normalize_excluded(excluded, warnings):
 def build_coverage(meas):
     entries = []
     for scope in SCOPES:
+        gap = scope_gap(scope, meas)
         if scope == "report":
             state, reason = "covered", "this report was produced"
-        elif scope in DOCKER_SCOPES and not meas["docker_available"]:
-            state, reason = "not covered", "Docker unavailable"
-        elif scope in ADMIN_SCOPES and not meas["admin"]:
-            state, reason = "not covered", "administrator rights missing"
-        elif scope in meas["partial_scopes"]:
-            state, reason = "not covered", "collector failed or partial"
-        elif scope not in meas["scopes_run"]:
-            state, reason = "not covered", "scope did not run"
+        elif gap is not None:
+            state, reason = "not covered", gap
         else:
             state, reason = "covered", "scope ran"
         entries.append({"scope": scope, "state": state, "reason": reason})
@@ -425,16 +609,29 @@ def build_admin_areas(meas):
 
 
 def build_units(rows, meas, warnings):
-    unit_names = sorted({row["unit"] for row in rows} | set(meas["free_before"]) | set(meas["free_after"]))
+    moved_in = {}
+    for row in rows:
+        destination = row["destination_unit"]
+        if row["cloud"] or row["result"] not in MOVED_RESULTS or destination in (None, row["unit"]):
+            continue
+        moved_in[destination] = moved_in.get(destination, 0) + (row["allocated_bytes"] or 0)
+    unit_names = sorted(
+        {row["unit"] for row in rows} | set(meas["free_before"]) | set(meas["free_after"]) | set(moved_in)
+    )
     units = []
     alerts = []
     for unit in unit_names:
         members = [row for row in rows if row["unit"] == unit]
         local = [row for row in members if not row["cloud"]]
-        applied = [row for row in local if row["result"] in APPLIED_RESULTS]
+        applied = [
+            row
+            for row in local
+            if row["result"] in APPLIED_RESULTS
+            and not (row["result"] in MOVED_RESULTS and row["destination_unit"] == unit)
+        ]
         deleted = sum(row["allocated_bytes"] or 0 for row in applied)
         deleted_known = all(row["allocated_bytes"] is not None for row in applied)
-        written = meas["written_bytes"].get(unit, 0)
+        written = meas["written_bytes"].get(unit, 0) + moved_in.get(unit, 0)
         before = meas["free_before"].get(unit)
         after = meas["free_after"].get(unit)
         delta = expected = tolerance = contaminated = None
@@ -548,7 +745,17 @@ def render_markdown(data):
     out.append("")
     out.append("## Hashes desta lista")
     out.append("")
-    out.extend(table(["Item", "SHA-256"], [[key, cell(header["hashes"][key] or "not provided")] for key in HASH_KEYS]))
+    out.extend(
+        table(
+            ["Item", "SHA-256", "Origem"],
+            [[key, cell(header["hashes"][key] or "not provided"), header["hash_sources"][key]] for key in HASH_KEYS],
+        )
+    )
+    out.append("")
+    out.append(
+        "Origem computed significa calculado por este relatório; declared significa copiado do arquivo de medições, "
+        "sem verificação."
+    )
     out.append("")
     out.append(
         "Qualquer alteração em código, catálogo, config ou critérios depois deste relatório exige repetir os testes e "
@@ -718,6 +925,8 @@ def render_markdown(data):
     out.append("")
     out.append("## Avisos sobre os dados")
     out.append("")
+    out.append(f"Caminhos com forma de segredo redigidos: {data['redactions']}")
+    out.append("")
     if data["warnings"]:
         out.extend(f"- {cell(w)}" for w in data["warnings"])
     else:
@@ -726,11 +935,12 @@ def render_markdown(data):
     return "\n".join(out)
 
 
-def build_report(candidates, excluded, previous_report=None, measurements=None):
+def build_report(candidates, excluded, previous_report=None, measurements=None, computed_hashes=()):
     warnings = []
-    meas = normalize_measurements(measurements, warnings)
-    rows = normalize_candidates(candidates, meas, warnings)
-    excluded_rows = normalize_excluded(excluded, warnings)
+    redactor = Redactor()
+    meas = normalize_measurements(measurements, warnings, computed_hashes)
+    rows = normalize_candidates(candidates, meas, warnings, redactor)
+    excluded_rows = normalize_excluded(excluded, warnings, redactor)
     coverage = build_coverage(meas)
     units, alerts = build_units(rows, meas, warnings)
     docker_cov = next(entry for entry in coverage if entry["scope"] == "docker")
@@ -740,6 +950,7 @@ def build_report(candidates, excluded, previous_report=None, measurements=None):
         "header": {
             "generated_at": meas["generated_at"],
             "hashes": meas["hashes"],
+            "hash_sources": meas["hash_sources"],
             "admin": meas["admin"],
             "docker_available": meas["docker_available"],
             "tolerance_percent": meas["tolerance_percent"],
@@ -760,7 +971,11 @@ def build_report(candidates, excluded, previous_report=None, measurements=None):
         "diff": build_diff(rows, previous_report),
         "alerts": alerts,
         "warnings": sorted(set(warnings)),
+        "redactions": 0,
     }
+    data = redactor.data(data)
+    data["redactions"] = redactor.count
+    data["warnings"] = sorted(set(data["warnings"]))
     return render_markdown(data), data
 
 
@@ -772,18 +987,30 @@ def has_git_ancestor(path):
     return any((parent / ".git").exists() for parent in [path, *path.parents])
 
 
+def target_forms(path):
+    text = str(path)
+    forms = set()
+    if ABSOLUTE_PATH.match(text):
+        forms.add(norm_path(os.path.normpath(text)))
+    try:
+        forms.add(norm_path(str(Path(text).resolve())))
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return forms
+
+
 def check_out_dir(out_dir, candidates, excluded):
     resolved = Path(out_dir).resolve()
-    target = norm_path(str(resolved))
+    targets = {norm_path(os.path.normpath(str(resolved))), norm_path(str(resolved))}
     if has_git_ancestor(resolved):
         raise ValueError("out-dir is inside a git work tree; choose a directory outside every target repository")
     for item in [*candidates, *excluded]:
         path = item.get("path") if isinstance(item, dict) else None
         if not isinstance(path, str) or not path:
             continue
-        normalized = norm_path(path)
-        if is_within(target, normalized) or is_within(normalized, target):
-            raise ValueError("out-dir overlaps a candidate or excluded path; reports must live outside the targets")
+        for normalized in target_forms(path):
+            if any(is_within(target, normalized) or is_within(normalized, target) for target in targets):
+                raise ValueError("out-dir overlaps a candidate or excluded path; reports must live outside the targets")
     return resolved
 
 
@@ -842,12 +1069,14 @@ def main(argv=None):
         if not isinstance(measurements, dict):
             raise ValueError("measurements must be a JSON object")
         hashes = dict(measurements.get("hashes") or {})
+        computed = []
         for key in HASH_KEYS:
             paths = getattr(args, key) or ([str(Path(__file__).resolve().parent)] if key == "code" else [])
             if paths:
                 hashes[key] = hash_files(paths)
+                computed.append(key)
         measurements = {**measurements, "hashes": hashes}
-        markdown, data = build_report(candidates, excluded, previous, measurements)
+        markdown, data = build_report(candidates, excluded, previous, measurements, computed)
         written = write_report(args.out_dir, markdown, data, candidates, excluded)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)

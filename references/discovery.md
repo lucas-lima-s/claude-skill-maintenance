@@ -110,7 +110,9 @@ logical size with zero recoverable and is never hydrated to inspect it.
 
 Report-only. Uninstall entries with a missing install location, Run keys and
 scheduled tasks whose executable is missing, services whose image is missing.
-Removal belongs to the `registry` scope, with its own exports and approvals.
+Removal of a registry key or a scheduled task belongs to the `registry` scope,
+through its own executor, export and approval; profile and BCD leftovers stay
+report-only.
 
 ### Pass 6: Drives and games
 
@@ -129,6 +131,47 @@ that is in use are never candidates.
 Hand over to the `docker` scope (`references/docker.md`). Images and volumes are
 listed by identifier with their references; the engine being stopped is reported
 as "not measured", not as zero.
+
+## Simulation protocol
+
+The `report` scope, and any dry run of a scope, follows this protocol. Run it in a
+normal, non-elevated session; a collector that needs administrator rights is
+`not covered`, never a reason to elevate.
+
+Accepted side effects, and nothing else is written:
+
+- `git fetch` with no prune option: it writes remote-tracking refs, objects and
+  `FETCH_HEAD` inside each repository's `.git`, never a branch, a tag or the
+  working tree.
+- A throwaway bare clone for the squash-merge probe (`git_predicates.py`
+  `classify`), created outside every target repository and linked worktree and
+  outside every cloud-sync root (system temporary folder by default, or
+  `--scratch-clone-root <dir>`), and removed afterwards. It adds no object to the
+  target, and the command refuses a folder inside a target or a sync root.
+- The report file and its inputs. The coordinator and `scripts/report.py` write
+  only into one report folder: an absolute path outside every target, outside
+  any git work tree and outside every cloud-sync root (for example under the
+  scratch location). It holds the three input files (`c.json`, `e.json`,
+  `m.json`, see `references/output-template.md`), any metadata snapshot CSV a
+  collector needs, and the output `report.md` and `report.json`.
+
+A simulation never creates a bundle, a manifest, a backup folder, a quarantine
+folder, an execution log, a plan file or a ref change, and it never runs a
+command of the closed action list. It also does not run a command taken from the
+configuration (`config.secrets_check_command`, the `version_command` of a tool)
+and does not start a container (the content probe of a Docker volume): the
+candidates that depend on them are `unknown` and the scope is `not covered`
+until the owner runs that scope itself.
+
+Measurement: before the first collector, sample the free space of every drive in
+`config.drives` (`Get-FreeSpaceSample`), and sample it again after the last one,
+or wrap the run per drive in `Measure-FreeSpace -Drive <X> -Action { ... }`, which
+returns the before and after figures and the difference. The report states both
+figures and the difference. A simulation removes nothing, so
+`Test-MeasurementContaminated` is called with `-Deleted 0`: a difference larger
+than the tolerance is flagged `contaminated` (another process wrote to the disk,
+or something this protocol does not allow ran), never reported as recovery. A
+drive that could not be sampled is `not covered`, not zero.
 
 ## Rejection rule
 
@@ -181,5 +224,10 @@ chat question in other agents), in small blocks, each with:
 - a recommendation with the reason and its price.
 
 The agent records the decision next to the candidate (`approved`, `kept`,
-`deferred`) and refuses to execute while any candidate is still undecided. This
-holds for the current round and every later one.
+`deferred`). In a plan the same answer is the item's `decision` field, together
+with `decided_by` and `decided_utc`: `approved` stays `approved`, `kept` becomes
+`rejected`, and a `deferred` candidate is left out of the plan, because a plan
+that holds any `pending` item refuses to execute whole (`plan-has-pending`) and
+nothing in it runs. Only `approved` items execute. The field is filled from the owner's
+answer only, never from the agent's own recommendation, and the plan is built
+after the answers, so a candidate that was never answered is not in it.

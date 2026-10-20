@@ -7,7 +7,9 @@ or the free-space measurement); every other volume is left alone.
 
 ## Elevation
 
-The operations need an elevated session. Check it first:
+The operations need an elevated session, which is the only part of a round that
+does. Do the analysis plan in a normal session and open the elevated one only
+for this scope, as a batch of its own. Check it first:
 
 ```powershell
 ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(

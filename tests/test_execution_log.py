@@ -7,7 +7,9 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import uuid
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +33,23 @@ PRELUDE = """$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $data = Get-Content -Raw -LiteralPath $env:EXLOG_DATA -Encoding UTF8 | ConvertFrom-Json
 . (Join-Path $env:EXLOG_SCRIPTS $env:EXLOG_MODULE)
+$script:MaintenanceConfigPath = $data.config_file
+$script:UninstallProvider = { @() }
+$script:ServiceProvider = { @() }
+$script:ProcessProvider = { @() }
+$script:InUseProvider = { [pscustomobject]@{ Complete = $true; Reason = $null; Lockers = @() } }
 $fixedTime = [datetime]::SpecifyKind([datetime]'2026-10-20T10:00:00', [System.DateTimeKind]::Utc)
+function Add-Approval([hashtable]$Item) {
+    $defaults = @{ decision = 'approved'; decided_by = 'reviewer'; decided_utc = '2026-10-20T10:00:00.0000000Z'; evidence_state = 'ok' }
+    foreach ($key in $defaults.Keys) { if (-not $Item.ContainsKey($key)) { $Item[$key] = $defaults[$key] } }
+    $Item
+}
+function New-TestPlan {
+    param($Items, [switch]$Current)
+    $hashes = [ordered]@{ code = ('a' * 64); config = ('b' * 64); catalog = ('c' * 64) }
+    if ($Current) { $hashes = Get-CurrentProvenanceHashes -ConfigPath $data.config_file -CatalogPath $data.catalog_file }
+    New-CleanupPlan -Path $data.plan_file -Items @($Items | ForEach-Object { Add-Approval $_ }) -CodeSha256 $hashes.code -ConfigSha256 $hashes.config -CatalogSha256 $hashes.catalog -SyncRoots @() -Force -CreatedUtc $fixedTime
+}
 $clock = { [datetime]::SpecifyKind([datetime]'2026-10-20T10:00:00', [System.DateTimeKind]::Utc) }
 $differentVolume = { param($a, $b) $false }
 function Write-Result {
@@ -57,7 +75,13 @@ def run_script(workdir: Path, body: str, data: dict, shell: str = "pwsh", module
     data_file.write_text(json.dumps(data), encoding="utf-8")
     script = workdir / f"run_{token}.ps1"
     script.write_text("\ufeff" + PRELUDE + body, encoding="utf-8")
-    env = {**os.environ, "EXLOG_DATA": str(data_file), "EXLOG_SCRIPTS": str(SCRIPTS), "EXLOG_MODULE": module}
+    env = {
+        **os.environ,
+        "EXLOG_DATA": str(data_file),
+        "EXLOG_SCRIPTS": str(SCRIPTS),
+        "EXLOG_MODULE": module,
+        "SKILLS_REPOS_ROOT": str(data.get("base", "")),
+    }
     result = subprocess.run(
         [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
         capture_output=True,
@@ -72,8 +96,39 @@ def run_script(workdir: Path, body: str, data: dict, shell: str = "pwsh", module
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
+CATALOG_ENTRY = {
+    "id": "c-any",
+    "pattern": "%REPOS_ROOT%\\**",
+    "type": "cache",
+    "minAgeDays": 30,
+    "exempt": True,
+    "regenCost": "low",
+    "ownerCheck": "process",
+    "neverTouch": False,
+    "lastVerified": date.today().isoformat(),
+    "status": "verified",
+    "notes": "test entry",
+}
+
+
 def read_entries(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def finals(entries: list[dict]) -> list[dict]:
+    return [entry for entry in entries if entry.get("phase") != "attempt"]
+
+
+def attempts(entries: list[dict]) -> list[dict]:
+    return [entry for entry in entries if entry.get("phase") == "attempt"]
+
+
+def age_tree(path: Path, days: int = 90) -> None:
+    stamp = time.time() - days * 86400
+    for dirpath, _dirnames, filenames in os.walk(path, topdown=False):
+        for name in filenames:
+            os.utime(os.path.join(dirpath, name), (stamp, stamp))
+        os.utime(dirpath, (stamp, stamp))
 
 
 @pytest.fixture
@@ -88,9 +143,21 @@ def arena(tmp_path):
         "canary_dir": base / "canary",
         "scratch": base / "scratch",
         "plan_file": base / "scratch" / "plan.json",
+        "config_file": base / "scratch" / "maintenance.json",
+        "catalog_file": base / "scratch" / "catalog.json",
     }
     for key in ("logroot", "work", "origin", "quarantine", "canary_dir", "scratch"):
         layout[key].mkdir()
+    layout["config_file"].write_text(
+        json.dumps(
+            {"require_execution_log": False, "in_use_guard": False, "catalog_path": str(layout["catalog_file"])}
+        ),
+        encoding="utf-8",
+    )
+    layout["catalog_file"].write_text(
+        json.dumps({"schemaVersion": 1, "entries": [CATALOG_ENTRY]}),
+        encoding="utf-8",
+    )
     canary = layout["canary_dir"] / "canary.txt"
     canary.write_bytes(b"canary-content-must-never-change")
     before = (canary.read_bytes(), canary.stat().st_mtime_ns, sorted(p.name for p in layout["canary_dir"].iterdir()))
@@ -331,11 +398,11 @@ def test_summary_counts_by_lot_and_status_and_sums_bytes_of_ok_entries(arena):
 
 PLAN_THREE = """
 $items = @(
-    @{ id = 'i1'; path = 'img-one'; action = 'docker-rmi'; recovery = 'regenerable' },
-    @{ id = 'i2'; path = 'img-two'; action = 'docker-rmi'; recovery = 'regenerable' },
-    @{ id = 'i3'; path = 'img-three'; action = 'docker-rmi'; recovery = 'regenerable' }
+    @{ id = 'i1'; path = 'img-one'; action = 'docker-rmi'; recovery = 'regenerable'; approved_identity = ('sha256:' + ('1' * 64)) },
+    @{ id = 'i2'; path = 'img-two'; action = 'docker-rmi'; recovery = 'regenerable'; approved_identity = ('sha256:' + ('2' * 64)) },
+    @{ id = 'i3'; path = 'img-three'; action = 'docker-rmi'; recovery = 'regenerable'; approved_identity = ('sha256:' + ('3' * 64)) }
 )
-$plan = New-CleanupPlan -Path $data.plan_file -Items $items -Force -CreatedUtc $fixedTime
+$plan = New-TestPlan -Items $items
 """
 
 
@@ -476,26 +543,28 @@ def test_safe_delete_without_a_log_is_unchanged_and_with_a_log_records_every_out
         folder = arena["work"] / name
         folder.mkdir()
         (folder / "data.bin").write_bytes(b"x" * 64)
+    age_tree(arena["work"] / "c")
     secret = arena["work"] / ".ssh"
     secret.mkdir()
     (secret / "id_rsa").write_text("never", encoding="utf-8")
     body = (
         NEW_LOG
+        + "$exempt = @{ Exempt = $true; CatalogId = 'c-any'; CatalogPath = $data.catalog_file }\n"
         + "$items = @(\n"
         + "  @{ id = 'a'; path = (Join-Path $data.work 'a'); action = 'delete'; recovery = 'recoverable'; backup = 'bundle-a' },\n"
         + "  @{ id = 'b'; path = (Join-Path $data.work 'b'); action = 'delete'; recovery = 'regenerable' }\n"
         + ")\n"
-        + "$plan = New-CleanupPlan -Path $data.plan_file -Items $items -Force -CreatedUtc $fixedTime\n"
+        + "$plan = New-TestPlan -Items $items -Current\n"
         + "[IO.File]::WriteAllBytes((Join-Path $data.work 'b\\data.bin'), [byte[]](1..200))\n"
-        + "$plain = Invoke-SafeDelete -Path (Join-Path $data.work 'c') -Exempt\n"
+        + "$plain = Invoke-SafeDelete -Path (Join-Path $data.work 'c') @exempt\n"
         + "$r = [ordered]@{}\n"
         + "$r.plain_status = $plain.Status\n"
         + "$r.plain_has_log_fields = ($null -ne $plain.PSObject.Properties['Logged'])\n"
         + "$ok = Invoke-SafeDelete -Path (Join-Path $data.work 'a') -Plan $plan -ItemId 'a' -ExecutionLog $log -Lot 'l1'\n"
         + "$drift = Invoke-SafeDelete -Path (Join-Path $data.work 'b') -Plan $plan -ItemId 'b' -ExecutionLog $log -Lot 'l1'\n"
-        + "$gone = Invoke-SafeDelete -Path (Join-Path $data.work 'ghost') -Exempt -ExecutionLog $log -Lot 'l1'\n"
-        + "$secret = Invoke-SafeDelete -Path (Join-Path $data.work '.ssh') -Exempt -ExecutionLog $log -Lot 'l1'\n"
-        + "$badlot = Invoke-SafeDelete -Path (Join-Path $data.work 'keepme') -Exempt -ExecutionLog $log -Lot '..'\n"
+        + "$gone = Invoke-SafeDelete -Path (Join-Path $data.work 'ghost') @exempt -ExecutionLog $log -Lot 'l1'\n"
+        + "$secret = Invoke-SafeDelete -Path (Join-Path $data.work '.ssh') @exempt -ExecutionLog $log -Lot 'l1'\n"
+        + "$badlot = Invoke-SafeDelete -Path (Join-Path $data.work 'keepme') @exempt -ExecutionLog $log -Lot '..'\n"
         + "$r.statuses = @($ok.Status, $drift.Status, $gone.Status, $secret.Status, $badlot.Status)\n"
         + "$r.logged = @($ok.Logged, $drift.Logged, $gone.Logged, $secret.Logged)\n"
         + "$r.stopped = @($ok.BatchStopped, $drift.BatchStopped)\n"
@@ -508,20 +577,24 @@ def test_safe_delete_without_a_log_is_unchanged_and_with_a_log_records_every_out
     assert out["logged"] == [True, True, True, True]
     assert out["stopped"] == [False, False]
     entries = read_entries(arena["log"])
-    assert [(e["status"], e["plan_item_id"]) for e in entries] == [
+    assert [(e["status"], e["plan_item_id"]) for e in finals(entries)] == [
         ("ok", "a"),
         ("refused", "b"),
         ("skipped", None),
         ("refused", None),
     ]
-    assert entries[0]["bytes"] == 64
-    assert entries[0]["backup"] == "bundle-a"
-    assert entries[0]["action"] == "delete"
-    assert "size-changed" in entries[1]["reason"]
-    assert entries[2]["reason"] == "absent"
-    assert entries[3]["path"] is None and entries[3]["path_redacted"] is True
+    assert [(e["status"], e["plan_item_id"], e["phase"]) for e in attempts(entries)] == [("unknown", "a", "attempt")]
+    assert entries.index(attempts(entries)[0]) < entries.index(finals(entries)[0])
+    assert attempts(entries)[0]["attempt_id"] == finals(entries)[0]["attempt_id"]
+    assert finals(entries)[0]["bytes"] == 64
+    assert finals(entries)[0]["backup"] == "bundle-a"
+    assert finals(entries)[0]["action"] == "delete"
+    assert "size-changed" in finals(entries)[1]["reason"]
+    assert finals(entries)[2]["reason"] == "absent"
+    assert finals(entries)[3]["path"] is None and finals(entries)[3]["path_redacted"] is True
     assert ".ssh" not in arena["log"].read_text(encoding="utf-8")
     assert not (arena["work"] / "a").exists()
+    assert not (arena["work"] / "c").exists()
     assert (arena["work"] / "b").exists()
     assert (arena["work"] / "keepme" / "data.bin").exists()
     assert (secret / "id_rsa").exists()
@@ -535,14 +608,17 @@ def test_safe_delete_stops_the_lot_after_an_unknown_state_and_leaves_the_target_
     other = arena["work"] / "other"
     other.mkdir()
     (other / "data.bin").write_bytes(b"x" * 64)
+    age_tree(victim)
+    age_tree(other)
     body = (
         NEW_LOG
+        + "$exempt = @{ Exempt = $true; CatalogId = 'c-any'; CatalogPath = $data.catalog_file }\n"
         + "$real = $script:PathAttributeProvider\n"
         + "$script:PathAttributeProvider = { param($p) throw [System.IO.IOException]::new('simulated') }\n"
-        + "$doubt = Invoke-SafeDelete -Path (Join-Path $data.work 'ghost') -Exempt -ExecutionLog $log -Lot 'l1'\n"
+        + "$doubt = Invoke-SafeDelete -Path (Join-Path $data.work 'ghost') @exempt -ExecutionLog $log -Lot 'l1'\n"
         + "$script:PathAttributeProvider = $real\n"
-        + "$after = Invoke-SafeDelete -Path (Join-Path $data.work 'victim') -Exempt -ExecutionLog $log -Lot 'l1'\n"
-        + "$elsewhere = Invoke-SafeDelete -Path (Join-Path $data.work 'other') -Exempt -ExecutionLog $log -Lot 'l2'\n"
+        + "$after = Invoke-SafeDelete -Path (Join-Path $data.work 'victim') @exempt -ExecutionLog $log -Lot 'l1'\n"
+        + "$elsewhere = Invoke-SafeDelete -Path (Join-Path $data.work 'other') @exempt -ExecutionLog $log -Lot 'l2'\n"
         + "Write-Result @{ doubt = @($doubt.Status, $doubt.BatchStopped); after = @($after.Status, $after.Reason, "
         + "$after.BatchStopped); elsewhere = $elsewhere.Status }"
     )
@@ -550,16 +626,16 @@ def test_safe_delete_stops_the_lot_after_an_unknown_state_and_leaves_the_target_
     assert out == {
         "doubt": ["unknown", True],
         "after": ["REFUSED", "batch-stopped", True],
-        "elsewhere": "removed",
+        "elsewhere": "REFUSED",
     }
     entries = read_entries(arena["log"])
-    assert [(e["lot"], e["status"], e["reason"]) for e in entries] == [
-        ("l1", "unknown", "unknown"),
-        ("l1", "refused", "batch-stopped"),
-        ("l2", "ok", None),
+    assert [(e["lot"], e["status"], e["reason"], e.get("phase")) for e in entries] == [
+        ("l1", "unknown", "unknown", None),
+        ("l1", "refused", "batch-stopped", None),
+        ("l2", "refused", "batch-stopped", None),
     ]
     assert (victim / "data.bin").exists()
-    assert not other.exists()
+    assert (other / "data.bin").exists()
 
 
 def make_move_origins(arena: dict, names: list[str]) -> None:
@@ -574,7 +650,7 @@ $items = @()
 foreach ($name in $data.names) {
     $items += @{ id = $name; path = (Join-Path $data.origin $name); action = 'move'; recovery = 'quarantine'; destination = $data.quarantine }
 }
-$plan = New-CleanupPlan -Path $data.plan_file -Items $items -Force -CreatedUtc $fixedTime
+$plan = New-TestPlan -Items $items -Current
 function Invoke-Move($index, $lot) {
     Move-ToQuarantine -Path $plan.items[$index].path -QuarantineRoot $data.quarantine -PlanItem $plan.items[$index] -Plan $plan -IsSameVolume $differentVolume -Clock $clock -ExecutionLog $log -Lot $lot
 }
@@ -602,28 +678,35 @@ def test_quarantine_move_records_each_result_and_stops_the_lot_after_a_failure(a
         + "complete = $check.Complete; failed = @($check.Failed) }"
     )
     out = run(arena, body, names=names)
-    assert out["statuses"] == ["quarantined", "refused", "failed", "refused", "quarantined"]
+    assert out["statuses"] == ["quarantined", "refused", "failed", "refused", "refused"]
     assert out["reasons"] == ["batch-stopped"]
-    assert out["stopped"] == [False, True, False]
+    assert out["stopped"] == [False, True, True]
     assert out["complete"] is True
     assert out["failed"] == ["q3"]
     entries = read_entries(arena["log"])
-    assert [(e["plan_item_id"], e["lot"], e["status"], e["action"]) for e in entries] == [
+    assert [(e["plan_item_id"], e["lot"], e["status"], e["action"]) for e in finals(entries)] == [
         ("q1", "q", "ok", "quarantine"),
         ("q2", "q", "refused", "quarantine"),
         ("q3", "q", "failed", "quarantine"),
         ("q4", "q", "refused", "quarantine"),
-        ("q5", "other", "ok", "quarantine"),
+        ("q5", "other", "refused", "quarantine"),
     ]
-    assert entries[0]["bytes"] == 64
-    assert entries[0]["backup"].startswith(str(arena["quarantine"]))
-    assert "size-changed" in entries[1]["reason"]
-    assert "simulated" in entries[2]["reason"]
-    assert entries[3]["reason"] == "batch-stopped"
-    for survivor in ("q2", "q3", "q4"):
+    assert [e["plan_item_id"] for e in attempts(entries)] == ["q1", "q3"]
+    for attempt in attempts(entries):
+        closing = [e for e in finals(entries) if e.get("attempt_id") == attempt["attempt_id"]]
+        assert len(closing) == 1 and closing[0]["plan_item_id"] == attempt["plan_item_id"]
+        assert entries.index(attempt) < entries.index(closing[0])
+    done = finals(entries)
+    assert done[0]["bytes"] == 64
+    assert done[0]["backup"].startswith(str(arena["quarantine"]))
+    assert "size-changed" in done[1]["reason"]
+    assert "simulated" in done[2]["reason"]
+    assert done[3]["reason"] == "batch-stopped"
+    assert done[4]["reason"] == "batch-stopped"
+    assert done[4]["plan_sha256"] == done[0]["plan_sha256"]
+    for survivor in ("q2", "q3", "q4", "q5"):
         assert (arena["origin"] / survivor).exists()
     assert not (arena["origin"] / "q1").exists()
-    assert not (arena["origin"] / "q5").exists()
 
 
 @needs_windows
@@ -653,13 +736,33 @@ def test_quarantine_batch_logs_the_items_it_did_not_attempt(arena):
     )
     out = run(arena, body, names=names)
     assert out == {"statuses": ["failed", "not-attempted", "not-attempted"], "complete": True}
-    entries = read_entries(arena["log"])
+    entries = finals(read_entries(arena["log"]))
     assert [(e["plan_item_id"], e["status"], e["reason"]) for e in entries][1:] == [
         ("q2", "skipped", "batch-stopped"),
         ("q3", "skipped", "batch-stopped"),
     ]
     for name in names:
         assert (arena["origin"] / name / "f.bin").exists()
+
+
+@needs_windows
+@pytest.mark.parametrize("shell", ["pwsh", pytest.param("powershell", marks=needs_windows_powershell)])
+def test_an_intent_carries_an_optional_reason_and_defaults_to_attempt(arena, shell):
+    body = (
+        NEW_LOG
+        + "$plain = New-ExecutionIntent -Log $log -Lot 'a' -Action delete -Path 'p1' -PlanItemId 'i1'\n"
+        + "Write-ExecutionIntent -Intent $plain\n"
+        + "$noted = New-ExecutionIntent -Log $log -Lot 'a' -Action docker-rm -Path 'p2' -PlanItemId 'i2' -Reason 'attempt; until=x; du-before total=1GB'\n"
+        + "Write-ExecutionIntent -Intent $noted\n"
+        + "$legacy = [pscustomobject]@{ Log = $log; Lot = 'a'; Action = 'delete'; AttemptId = 'abcdef0123456789'; Path = 'p3'; Bytes = $null; Backup = ''; PlanItemId = 'i3'; PlanSha256 = ''; Written = $false }\n"
+        + "Write-ExecutionIntent -Intent $legacy\n"
+        + "Write-Result @{ open = @(Get-ExecutionLogOpenAttempts -Entries (Read-ExecutionLog -Log $log).Entries).Count }"
+    )
+    out = run(arena, body, shell=shell)
+    assert out["open"] == 3
+    reasons = [entry["reason"] for entry in read_entries(arena["log"])]
+    assert reasons == ["attempt", "attempt; until=x; du-before total=1GB", "attempt"]
+    assert {entry["phase"] for entry in read_entries(arena["log"])} == {"attempt"}
 
 
 @needs_pwsh

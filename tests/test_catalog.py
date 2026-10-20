@@ -95,6 +95,9 @@ def populate(target: Path, mtime: float, young_mtime: float | None = None) -> li
     return files
 
 
+KEEP_NAMES = {"vscode-obsolete-extensions": lambda name: name.replace(".", "_")}
+
+
 def same_path(left: str | Path, right: str | Path) -> bool:
     return os.path.normcase(os.path.normpath(str(left))) == os.path.normcase(os.path.normpath(str(right)))
 
@@ -134,11 +137,15 @@ def test_delete_fixture_matches_and_decides(entry, tmp_path):
 def test_keep_fixture_does_not_match(entry, tmp_path):
     env = make_env(tmp_path)
     target = materialize(entry["pattern"], env)
-    keep = target.with_name("zz-" + target.name + "-keep")
+    keep = target.with_name(KEEP_NAMES.get(entry["id"], lambda name: "zz-" + name + "-keep")(target.name))
     populate(keep, NOW_TS - (entry["minAgeDays"] + 5) * DAY)
     assert not any(entry["id"] in result.entry_ids for result in run([keep], CATALOG, env))
     segments = entry["pattern"].split("\\")
-    elsewhere = tmp_path / "elsewhere" / Path(*[("deep" if s == "**" else s.replace("*", "x")) for s in segments[1:]])
+    elsewhere = (
+        tmp_path
+        / "elsewhere"
+        / Path(*[("deep" if s == "**" else s.replace("*", "x").replace("?", "x")) for s in segments[1:]])
+    )
     populate(elsewhere, NOW_TS - (entry["minAgeDays"] + 5) * DAY)
     assert not any(entry["id"] in result.entry_ids for result in run([elsewhere], CATALOG, env))
 
@@ -553,7 +560,20 @@ REQUIRED_PATTERN_FRAGMENTS = [
     "npm-cache\\_cacache",
     "pnpm-cache",
     "uv\\cache",
-    "pypoetry\\Cache",
+    "pypoetry\\Cache\\cache",
+    "pypoetry\\Cache\\artifacts",
+    "pypoetry\\Cache\\virtualenvs",
+    ".sonar\\cache",
+    ".gradle\\wrapper\\dists",
+    ".gradle\\daemon",
+    ".gradle\\caches",
+    ".gradle\\gradle.properties",
+    ".gradle\\init.d",
+    ".gradle\\scripts",
+    ".bun\\bin\\*.outdated",
+    ".vscode\\extensions\\.????????-????-????-????-????????????",
+    ".vscode\\extensions\\*.*-*.*",
+    "vscode-remote-wsl\\stable",
     "pypa",
     "node-gyp",
     "Cypress",
@@ -573,6 +593,129 @@ REQUIRED_PATTERN_FRAGMENTS = [
 @pytest.mark.parametrize("fragment", REQUIRED_PATTERN_FRAGMENTS)
 def test_versioned_catalog_covers_the_recurring_families(fragment):
     assert any(fragment in entry["pattern"] for entry in ENTRIES)
+
+
+def decisions_for(tmp_path: Path, relative: str, age_days: int = 90) -> dict[str, str]:
+    env = make_env(tmp_path)
+    root, *rest = relative.split("\\")
+    target = Path(env[root]).joinpath(*rest)
+    populate(target, NOW_TS - age_days * DAY)
+    return {entry_id: result.decision for result in run([target], CATALOG, env) for entry_id in result.entry_ids}
+
+
+def test_poetry_cache_parent_and_virtualenvs_are_never_targets(tmp_path):
+    env = make_env(tmp_path)
+    parent = Path(env["%LOCALAPPDATA%"]) / "pypoetry" / "Cache"
+    populate(parent, NOW_TS - 90 * DAY)
+    assert run([parent], CATALOG, env) == []
+    environment = parent / "virtualenvs" / "project-py3.12"
+    populate(environment, NOW_TS - 90 * DAY)
+    results = run([environment], CATALOG, env)
+    assert [result.decision for result in results] == ["never-touch"]
+    assert results[0].entry_ids == ("poetry-virtualenvs",)
+    assert results[0].path.endswith("virtualenvs")
+
+
+def test_poetry_download_caches_are_candidates_only_when_aged(tmp_path):
+    for name, entry_id in (("cache", "poetry-cache"), ("artifacts", "poetry-artifacts-cache")):
+        scratch = tmp_path / name
+        scratch.mkdir()
+        assert decisions_for(scratch, f"%LOCALAPPDATA%\\pypoetry\\Cache\\{name}") == {entry_id: "candidate"}
+        young = tmp_path / f"young-{name}"
+        young.mkdir()
+        assert decisions_for(young, f"%LOCALAPPDATA%\\pypoetry\\Cache\\{name}", age_days=3) == {entry_id: "vetoed"}
+
+
+@pytest.mark.parametrize("name", ["gradle.properties", "init.d", "scripts"])
+def test_gradle_user_configuration_is_never_touch(tmp_path, name):
+    decisions = decisions_for(tmp_path, f"%USERPROFILE%\\.gradle\\{name}")
+    assert set(decisions.values()) == {"never-touch"}
+
+
+@pytest.mark.parametrize("relative", [".gradle", ".gradle\\wrapper", ".gradle\\native", ".gradle\\wrapper\\other"])
+def test_gradle_roots_and_unlisted_children_match_nothing(tmp_path, relative):
+    env = make_env(tmp_path)
+    target = Path(env["%USERPROFILE%"]).joinpath(*relative.split("\\"))
+    populate(target, NOW_TS - 90 * DAY)
+    assert run([target], CATALOG, env) == []
+
+
+def test_gradle_dists_and_daemon_are_candidates_and_caches_only_report(tmp_path):
+    first = tmp_path / "a"
+    second = tmp_path / "b"
+    third = tmp_path / "c"
+    for folder in (first, second, third):
+        folder.mkdir()
+    assert decisions_for(first, "%USERPROFILE%\\.gradle\\wrapper\\dists") == {"gradle-wrapper-dists": "candidate"}
+    assert decisions_for(second, "%USERPROFILE%\\.gradle\\daemon") == {"gradle-daemon": "candidate"}
+    assert decisions_for(third, "%USERPROFILE%\\.gradle\\caches") == {"gradle-caches": "report-only"}
+
+
+def test_bun_outdated_binaries_match_by_suffix_only(tmp_path):
+    env = make_env(tmp_path)
+    folder = Path(env["%USERPROFILE%"]) / ".bun" / "bin"
+    folder.mkdir(parents=True)
+    old = NOW_TS - 90 * DAY
+    paths = {name: folder / name for name in ("bun.exe.outdated", "bunx.exe.outdated", "bun.exe", "bunx.exe")}
+    for path in paths.values():
+        path.write_bytes(b"x")
+        os.utime(path, (old, old))
+    results = run(list(paths.values()), CATALOG, env)
+    assert {Path(result.path).name for result in results} == {"bun.exe.outdated", "bunx.exe.outdated"}
+    assert {result.decision for result in results} == {"candidate"}
+
+
+def test_interrupted_vscode_install_is_a_candidate_and_installed_extensions_are_not(tmp_path):
+    env = make_env(tmp_path)
+    extensions = Path(env["%USERPROFILE%"]) / ".vscode" / "extensions"
+    temporary = extensions / ".261fefd9-b4ff-4cdf-839e-d4a02e7d40b6"
+    installed = extensions / "publisher.tool-1.2.3"
+    short = extensions / ".261fefd9-b4ff-4cdf-839e-d4a02e7d40"
+    for folder in (temporary, installed, short):
+        populate(folder, NOW_TS - 90 * DAY)
+    by_name = {Path(result.path).name: result for result in run([temporary, installed, short], CATALOG, env)}
+    assert by_name[temporary.name].entry_ids == ("vscode-interrupted-extension-install",)
+    assert by_name[temporary.name].decision == "candidate"
+    assert by_name[installed.name].entry_ids == ("vscode-obsolete-extensions",)
+    assert by_name[installed.name].decision == "report-only"
+    assert short.name not in by_name
+
+
+def test_vscode_installed_extension_is_never_a_candidate_even_when_old(tmp_path):
+    env = make_env(tmp_path)
+    folder = Path(env["%USERPROFILE%"]) / ".vscode" / "extensions" / "ms-python.python-2024.2.1-win32-x64"
+    populate(folder, NOW_TS - 900 * DAY)
+    results = run([folder], CATALOG, env)
+    assert [result.decision for result in results] == ["report-only"]
+
+
+def test_interrupted_vscode_install_is_vetoed_by_a_single_young_file(tmp_path):
+    env = make_env(tmp_path)
+    folder = Path(env["%USERPROFILE%"]) / ".vscode" / "extensions" / ".261fefd9-b4ff-4cdf-839e-d4a02e7d40b6"
+    populate(folder, NOW_TS - 90 * DAY, young_mtime=NOW_TS - DAY)
+    result = run([folder], CATALOG, env)[0]
+    assert result.decision == "vetoed"
+    assert "newer than" in result.reason
+
+
+def test_vscode_remote_server_cache_is_only_the_stable_folder(tmp_path):
+    env = make_env(tmp_path)
+    root = Path(env["%USERPROFILE%"]) / "vscode-remote-wsl"
+    stable = root / "stable"
+    other = root / "insiders"
+    for folder in (stable, other):
+        populate(folder, NOW_TS - 90 * DAY)
+    results = run([root, stable, other], CATALOG, env)
+    assert [Path(result.path).name for result in results] == ["stable"]
+    assert results[0].decision == "candidate"
+
+
+def test_local_catalog_when_present_loads_with_the_versioned_one():
+    local = ROOT / "config" / "catalog.local.json"
+    if not local.is_file():
+        pytest.skip("no local catalog on this machine")
+    merged = catalog.load_catalog(CATALOG_FILE, local, forbidden_terms=FORBIDDEN, today=TODAY)
+    assert len(merged["entries"]) > len(ENTRIES)
 
 
 def test_versioned_catalog_is_generic_and_clean():

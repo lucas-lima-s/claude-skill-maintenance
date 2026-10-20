@@ -269,11 +269,18 @@ function Remove-OwnedTree {
     return $true
 }
 
+function Get-OriginExpectedPath {
+    param([string]$OriginPlain, [string]$Rel)
+    if ([string]::IsNullOrEmpty($Rel)) { return $OriginPlain }
+    $OriginPlain.TrimEnd([char]'\') + '\' + $Rel
+}
+
 function Remove-VerifiedOrigin {
     param(
         [Parameter(Mandatory)]$OriginTree,
         [Parameter(Mandatory)]$CopyTree,
         [Parameter(Mandatory)][string]$OriginProbe,
+        [Parameter(Mandatory)][string]$OriginPlain,
         $Known = $null,
         [string]$ItemId
     )
@@ -303,18 +310,18 @@ function Remove-VerifiedOrigin {
             $left++
             continue
         }
-        if ($file.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
-            [System.IO.File]::SetAttributes($entry.Full, ($file.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
-        }
-        [System.IO.File]::Delete($entry.Full)
+        $removedFile = [FsSafe]::Delete($entry.Full, (Get-OriginExpectedPath -OriginPlain $OriginPlain -Rel $entry.Rel), $false)
+        if (-not $removedFile.Deleted) { throw ('origin-delete-failed:' + [string]$removedFile.Abort) }
         Invoke-QuarantineFault -Point 'during-delete' -ItemId $ItemId
     }
     if (-not $OriginTree.IsFile) {
         $directories = @($OriginTree.Entries | Where-Object { $_.IsDir } | Sort-Object { $_.Rel.Length } -Descending)
         foreach ($directory in $directories) {
-            try { [System.IO.Directory]::Delete($directory.Full, $false) } catch { $left++ }
+            $removedDirectory = [FsSafe]::Delete($directory.Full, (Get-OriginExpectedPath -OriginPlain $OriginPlain -Rel $directory.Rel), $true)
+            if (-not $removedDirectory.Deleted) { $left++ }
         }
-        try { [System.IO.Directory]::Delete($OriginProbe, $false) } catch { $left++ }
+        $removedRoot = [FsSafe]::Delete($OriginProbe, $OriginPlain, $true)
+        if (-not $removedRoot.Deleted) { $left++ }
     }
     [pscustomobject]@{ Ok = ($left -eq 0); Left = $left; Reason = $(if ($left -eq 0) { $null } else { 'origin-not-empty' }) }
 }
@@ -446,7 +453,16 @@ function Move-ToQuarantineCore {
         [scriptblock]$Clock,
         [string]$RetentionClass = 'one-time-work',
         [ValidateRange(0, 36500)][int]$RetentionDays = 0,
-        [string[]]$ExtraDeny = @()
+        [string[]]$ExtraDeny = @(),
+        $CurrentHashes = $null,
+        [string[]]$SyncRoots,
+        [string]$CurrentFrozenListSha256,
+        [switch]$RequireFrozenList,
+        [string]$ExpectedPlanSha256,
+        [switch]$Stage5,
+        [string]$CatalogPath = '',
+        [string]$ConfigPath = '',
+        $Intent = $null
     )
     $id = [string](Get-PlanField -Source $PlanItem -Name 'id')
     $refuse = { param($Reason, $Extra) New-QuarantineResult -Status 'refused' -Reason $Reason -Id $id }
@@ -457,9 +473,17 @@ function Move-ToQuarantineCore {
     if ($Plan -is [string]) {
         try { $Plan = Import-CleanupPlan -Path $Plan } catch { return & $refuse 'plan-unreadable' }
     }
-    $check = Test-CleanupPlan -Plan $Plan
-    if (-not $check.Valid) { return & $refuse ('plan-invalid:' + $check.Reason) }
+    $validatedPlan = Get-ValidatedPlan -Plan $Plan
+    if (-not $validatedPlan.Check.Valid) { return & $refuse ('plan-invalid:' + $validatedPlan.Check.Reason) }
+    $gate = Get-PlanGateRefusal -Validated $validatedPlan -ExpectedPlanSha256 $ExpectedPlanSha256 -Stage5 ([bool]$Stage5)
+    if ($null -ne $gate) { return & $refuse $gate }
     $planSha = ([string](Get-PlanField -Source $Plan -Name 'plan_sha256')).ToLowerInvariant()
+    if (-not (Get-Command -Name Get-QuarantineGuardRefusal -ErrorAction SilentlyContinue)) { return & $refuse 'guards-unavailable' }
+    if ($null -eq $CurrentHashes) {
+        if (-not (Get-Command -Name Get-ProvenanceHashesForExecution -ErrorAction SilentlyContinue)) { return & $refuse 'provenance-unavailable' }
+        $CurrentHashes = Get-ProvenanceHashesForExecution -ConfigPath $ConfigPath -CatalogPath $CatalogPath
+        if ($null -eq $CurrentHashes) { return & $refuse 'provenance-unavailable' }
+    }
     $planned = @(Get-PlanField -Source $Plan -Name 'items') | Where-Object { $_.id -eq $id } | Select-Object -First 1
     if ($null -eq $planned) { return & $refuse 'item-not-in-plan' }
     foreach ($field in @('path', 'action', 'recovery')) {
@@ -477,16 +501,21 @@ function Move-ToQuarantineCore {
         return & $refuse 'destination-not-approved'
     }
 
-    $originNormalized = ConvertTo-DenyPath -Path $Path
+    $originCanonical = Get-CanonicalPath -Path $Path
+    $originSubject = $Path
+    if ($originCanonical.Ok) { $originSubject = $originCanonical.Path }
+    $originNormalized = ConvertTo-DenyPath -Path $originSubject
     if ($originNormalized.Ok) {
         $originResolved = Resolve-DenyLongPath -Path $originNormalized.Path
         if (Test-PathBoundaryPrefix -Path $originResolved -Prefix $rootPath) { return & $refuse 'origin-inside-quarantine' }
         if (Test-PathBoundaryPrefix -Path $rootPath -Prefix $originResolved) { return & $refuse 'destination-inside-origin' }
     }
-    $originVerdict = Test-DenyPath -Path $Path -ExtraDeny (@($ExtraDeny) + @($rootPath))
+    $originVerdict = Test-DenyPath -Path $originSubject -ExtraDeny (@($ExtraDeny) + @($rootPath))
     if ($originVerdict.Denied) { return & $refuse ('denied:' + $originVerdict.Reason) }
     $originPath = $originVerdict.Path
-    if (-not $originPath.Equals(([string]$planned.path), [System.StringComparison]::OrdinalIgnoreCase)) { return & $refuse 'plan-item-path-mismatch' }
+    $pathComparison = [System.StringComparison]::OrdinalIgnoreCase
+    if ($originCanonical.Ok) { $originPath = $originCanonical.Path; $pathComparison = [System.StringComparison]::Ordinal }
+    if (-not $originPath.Equals(([string]$planned.path), $pathComparison)) { return & $refuse 'path-differs-from-plan' }
     $leaf = Get-LeafName -Path $originPath
     $layout = Get-QuarantineLayout -RootPath $rootPath -PlanSha256 $planSha -Id $id -Leaf $leaf
     $destVerdict = Test-DenyPath -Path $layout.PayloadPlain
@@ -499,6 +528,10 @@ function Move-ToQuarantineCore {
     if ($same) { return & $refuse 'same-volume' }
 
     $originProbe = ConvertTo-ProbePath -Path $originPath
+    if ($null -ne $originProbe -and (Test-ProbeExists -ProbePath $originProbe)) {
+        $guard = Get-QuarantineGuardRefusal -Resolved $originPath -Planned $planned -CatalogPath $CatalogPath
+        if ($null -ne $guard) { return & $refuse $guard }
+    }
     $receiptProbe = ConvertTo-ProbePath -Path $layout.ReceiptPlain
     $containerProbe = ConvertTo-ProbePath -Path $layout.ContainerPlain
     $partialProbe = ConvertTo-ProbePath -Path $layout.PartialPlain
@@ -530,15 +563,30 @@ function Move-ToQuarantineCore {
             if ((Get-InventoryDigest -Entries $copyTree.Entries) -ne [string]$first.inventory_sha256) { return & $refuse 'receipt-copy-mismatch' }
             $originTree = Get-QuarantineTree -ProbeRoot $originProbe
             if ($null -ne $originTree.Reason) { return & $refuse ('origin-changed-after-copy:' + $originTree.Reason) }
+            if ($null -ne $Intent) {
+                try { Write-ExecutionIntent -Intent $Intent }
+                catch { return & $refuse 'intent-not-logged' }
+            }
             $phase = 'delete'
-            $removal = Remove-VerifiedOrigin -OriginTree $originTree -CopyTree $copyTree -OriginProbe $originProbe -ItemId $id
+            $removal = Remove-VerifiedOrigin -OriginTree $originTree -CopyTree $copyTree -OriginProbe $originProbe -OriginPlain $originPath -ItemId $id
             if ($null -ne $removal.Reason -and $removal.Reason -eq 'origin-changed-after-copy') { return & $refuse $removal.Reason }
             $status = if ($removal.Ok) { 'quarantined' } else { 'partial' }
             return New-QuarantineResult -Status $status -Reason $removal.Reason -Id $id -ReceiptPath $layout.ReceiptPlain -Destination $layout.PayloadPlain -Bytes ([long]$first.bytes) -InventorySha256 ([string]$first.inventory_sha256) -OriginDeleted $removal.Ok -Resumed $true -LeftBehind $removal.Left
         }
 
         $phase = 'freshness'
-        $verdict = Test-PlanItemExecutable -Plan $Plan -ItemId $id -ExtraDeny (@($ExtraDeny) + @($rootPath))
+        $verify = @{
+            Plan              = $Plan
+            ItemId            = $id
+            ExtraDeny         = @($ExtraDeny)
+            CurrentHashes     = $CurrentHashes
+            RequireFrozenList = ([bool]$RequireFrozenList -or [bool]$Stage5)
+            Stage5            = $Stage5
+        }
+        if ($PSBoundParameters.ContainsKey('ExpectedPlanSha256')) { $verify.ExpectedPlanSha256 = $ExpectedPlanSha256 }
+        if ($PSBoundParameters.ContainsKey('SyncRoots')) { $verify.SyncRoots = $SyncRoots }
+        if ($PSBoundParameters.ContainsKey('CurrentFrozenListSha256')) { $verify.CurrentFrozenListSha256 = $CurrentFrozenListSha256 }
+        $verdict = Test-PlanItemExecutable @verify
         if (-not $verdict.Ok) { return & $refuse ('plan-item-refused:' + $verdict.Reason) }
 
         $phase = 'scan'
@@ -548,6 +596,10 @@ function Move-ToQuarantineCore {
         if ($null -eq $free) { return & $refuse 'free-space-unknown' }
         if ([long]$free -lt $originTree.Bytes) { return & $refuse 'insufficient-space' }
 
+        if ($null -ne $Intent) {
+            try { Write-ExecutionIntent -Intent $Intent }
+            catch { return & $refuse 'intent-not-logged' }
+        }
         $phase = 'prepare'
         foreach ($child in @('items', 'receipts')) {
             [void][System.IO.Directory]::CreateDirectory((ConvertTo-ProbePath -Path ($rootPath.TrimEnd([char]'\') + '\' + $child)))
@@ -613,7 +665,7 @@ function Move-ToQuarantineCore {
         if ($null -ne $fresh.Reason) {
             return New-QuarantineResult -Status 'partial' -Reason ('origin-changed-after-copy:' + $fresh.Reason) -Id $id -ReceiptPath $layout.ReceiptPlain -Destination $layout.PayloadPlain -Bytes ([long]$originTree.Bytes) -InventorySha256 $originDigest
         }
-        $removal = Remove-VerifiedOrigin -OriginTree $fresh -CopyTree $copyTree -OriginProbe $originProbe -Known $known -ItemId $id
+        $removal = Remove-VerifiedOrigin -OriginTree $fresh -CopyTree $copyTree -OriginProbe $originProbe -OriginPlain $originPath -Known $known -ItemId $id
         $status = if ($removal.Ok) { 'quarantined' } else { 'partial' }
         New-QuarantineResult -Status $status -Reason $removal.Reason -Id $id -ReceiptPath $layout.ReceiptPlain -Destination $layout.PayloadPlain -Bytes ([long]$originTree.Bytes) -InventorySha256 $originDigest -OriginDeleted $removal.Ok -LeftBehind $removal.Left
     }
@@ -651,6 +703,14 @@ function Move-ToQuarantine {
         [string]$RetentionClass = 'one-time-work',
         [ValidateRange(0, 36500)][int]$RetentionDays = 0,
         [string[]]$ExtraDeny = @(),
+        $CurrentHashes = $null,
+        [string[]]$SyncRoots,
+        [string]$CurrentFrozenListSha256,
+        [switch]$RequireFrozenList,
+        [string]$ExpectedPlanSha256,
+        [switch]$Stage5,
+        [string]$CatalogPath = '',
+        [string]$ConfigPath = '',
         $ExecutionLog = $null,
         [string]$Lot = 'unassigned'
     )
@@ -658,22 +718,39 @@ function Move-ToQuarantine {
     foreach ($key in $PSBoundParameters.Keys) {
         if ($key -notin @('ExecutionLog', 'Lot')) { $forward[$key] = $PSBoundParameters[$key] }
     }
-    if ($null -eq $ExecutionLog) { return Move-ToQuarantineCore @forward }
     $id = [string](Get-PlanField -Source $PlanItem -Name 'id')
+    if ($null -eq $ExecutionLog) {
+        if (Test-ExecutionLogRequired) { return New-QuarantineResult -Status 'refused' -Reason 'log-required' -Id $id }
+        return Move-ToQuarantineCore @forward
+    }
     if ($Lot -notmatch $script:ExecutionLogNamePattern -or $Lot.EndsWith('.')) {
         return New-QuarantineResult -Status 'refused' -Reason 'invalid-lot' -Id $id
     }
+    $planSha = ''
+    try {
+        $planForLog = $Plan
+        if ($planForLog -is [string]) { $planForLog = Import-CleanupPlan -Path $planForLog }
+        $validatedForLog = Get-ValidatedPlan -Plan $planForLog
+        if ($validatedForLog.Check.Valid) { $planSha = [string]$validatedForLog.Check.ComputedSha256 }
+    }
+    catch { $planSha = '' }
+    if ($planSha.Length -eq 0 -and $ExpectedPlanSha256 -match '^[0-9A-Fa-f]{64}$') { $planSha = $ExpectedPlanSha256.ToLowerInvariant() }
     $stopped = $true
-    try { $stopped = Test-BatchShouldStop -Log $ExecutionLog -Lot $Lot } catch { $stopped = $true }
+    $runWide = $planSha.Length -eq 0
+    try { $stopped = Test-BatchShouldStop -Log $ExecutionLog -Lot $Lot -PlanSha256 $planSha -RunWide:$runWide } catch { $stopped = $true }
     if ($stopped) {
         $refused = New-QuarantineResult -Status 'refused' -Reason 'batch-stopped' -Id $id
-        return Register-ExecutionOutcome -Result $refused -Log $ExecutionLog -Lot $Lot -Action 'quarantine' -Status 'refused' -Path $Path -Bytes (Get-PlanField -Source $PlanItem -Name 'bytes') -Reason 'batch-stopped' -PlanItemId $id
+        return Register-ExecutionOutcome -Result $refused -Log $ExecutionLog -Lot $Lot -Action 'quarantine' -Status 'refused' -Path $Path -Bytes (Get-PlanField -Source $PlanItem -Name 'bytes') -Reason 'batch-stopped' -PlanItemId $id -PlanSha256 $planSha -RunWide:$runWide
     }
+    $intent = New-ExecutionIntent -Log $ExecutionLog -Lot $Lot -Action 'quarantine' -Path $Path -Bytes (Get-PlanField -Source $PlanItem -Name 'bytes') -PlanItemId $id -PlanSha256 $planSha
+    $forward['Intent'] = $intent
     $result = Move-ToQuarantineCore @forward
     $mapped = ConvertTo-QuarantineLogStatus -Result $result
     $amount = $result.Bytes
     if ($null -eq $amount) { $amount = Get-PlanField -Source $PlanItem -Name 'bytes' }
-    Register-ExecutionOutcome -Result $result -Log $ExecutionLog -Lot $Lot -Action 'quarantine' -Status $mapped.Status -Path $Path -Bytes $amount -Backup ([string]$result.Destination) -Reason $mapped.Reason -PlanItemId $id
+    $attemptId = ''
+    if ($intent.Written) { $attemptId = $intent.AttemptId }
+    Register-ExecutionOutcome -Result $result -Log $ExecutionLog -Lot $Lot -Action 'quarantine' -Status $mapped.Status -Path $Path -Bytes $amount -Backup ([string]$result.Destination) -Reason $mapped.Reason -PlanItemId $id -AttemptId $attemptId -PlanSha256 $planSha -RunWide:$runWide
 }
 
 function Invoke-QuarantineBatch {
@@ -687,6 +764,14 @@ function Invoke-QuarantineBatch {
         [string]$RetentionClass = 'one-time-work',
         [int]$RetentionDays = 0,
         [string[]]$ExtraDeny = @(),
+        $CurrentHashes = $null,
+        [string[]]$SyncRoots,
+        [string]$CurrentFrozenListSha256,
+        [switch]$RequireFrozenList,
+        [string]$ExpectedPlanSha256,
+        [switch]$Stage5,
+        [string]$CatalogPath = '',
+        [string]$ConfigPath = '',
         $ExecutionLog = $null,
         [string]$Lot = 'unassigned'
     )
@@ -714,6 +799,14 @@ function Invoke-QuarantineBatch {
             RetentionDays  = $RetentionDays
             ExtraDeny      = $ExtraDeny
         }
+        if ($null -ne $CurrentHashes) { $arguments['CurrentHashes'] = $CurrentHashes }
+        if ($PSBoundParameters.ContainsKey('SyncRoots')) { $arguments['SyncRoots'] = $SyncRoots }
+        if ($PSBoundParameters.ContainsKey('CurrentFrozenListSha256')) { $arguments['CurrentFrozenListSha256'] = $CurrentFrozenListSha256 }
+        if ($RequireFrozenList) { $arguments['RequireFrozenList'] = $true }
+        if ($Stage5) { $arguments['Stage5'] = $true }
+        if ($PSBoundParameters.ContainsKey('ExpectedPlanSha256')) { $arguments['ExpectedPlanSha256'] = $ExpectedPlanSha256 }
+        if (-not [string]::IsNullOrEmpty($CatalogPath)) { $arguments['CatalogPath'] = $CatalogPath }
+        if (-not [string]::IsNullOrEmpty($ConfigPath)) { $arguments['ConfigPath'] = $ConfigPath }
         if ($null -ne $IsSameVolume) { $arguments['IsSameVolume'] = $IsSameVolume }
         if ($null -ne $Clock) { $arguments['Clock'] = $Clock }
         if ($null -ne $ExecutionLog) {
@@ -831,13 +924,14 @@ function Restore-Quarantine {
     }
 }
 
-function Remove-Quarantine {
+function Remove-QuarantineCore {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$ReceiptPath,
         [switch]$ValidationDone,
         [scriptblock]$Clock,
-        [string[]]$ExtraDeny = @()
+        [string[]]$ExtraDeny = @(),
+        $Intent = $null
     )
     $context = Resolve-ReceiptContext -ReceiptPath $ReceiptPath -ExtraDeny $ExtraDeny
     if (-not $context.Ok) { return New-QuarantineResult -Status 'refused' -Reason $context.Reason }
@@ -855,6 +949,10 @@ function Remove-Quarantine {
     $now = Get-QuarantineClockValue -Clock $Clock
     if ($now.ToUniversalTime() -lt $due.ToUniversalTime()) { return & $refuse 'retention-not-elapsed' }
     if (-not $ValidationDone) { return & $refuse 'validation-pending' }
+    if ($null -ne $Intent) {
+        try { Write-ExecutionIntent -Intent $Intent }
+        catch { return & $refuse 'intent-not-logged' }
+    }
     try {
         $containerProbe = ConvertTo-ProbePath -Path $context.Layout.ContainerPlain
         $removed = Remove-OwnedTree -ContainerProbe $containerProbe
@@ -865,4 +963,87 @@ function Remove-Quarantine {
     catch {
         New-QuarantineResult -Status 'failed' -Reason ('remove: ' + [string]$_.Exception.Message) -Id $id -ReceiptPath $ReceiptPath
     }
+}
+
+function ConvertTo-RemovalLogStatus {
+    param($Result)
+    $reason = [string]$Result.Reason
+    switch -CaseSensitive ([string]$Result.Status) {
+        'removed' { return [pscustomobject]@{ Status = 'ok'; Reason = $reason } }
+        'failed' { return [pscustomobject]@{ Status = 'failed'; Reason = $reason } }
+        'refused' { return [pscustomobject]@{ Status = 'refused'; Reason = $reason } }
+        default { return [pscustomobject]@{ Status = 'unknown'; Reason = ('unmapped-status:' + [string]$Result.Status) } }
+    }
+}
+
+function Get-QuarantineRemovalGate {
+    param($Plan, [string]$ExpectedPlanSha256, [bool]$Stage5, $Context)
+    $outcome = [pscustomobject]@{ Reason = $null; PlanSha = '' }
+    if ($ExpectedPlanSha256 -match '^[0-9A-Fa-f]{64}$') { $outcome.PlanSha = $ExpectedPlanSha256.ToLowerInvariant() }
+    if ($null -eq $Plan) { $outcome.Reason = 'plan-required'; return $outcome }
+    if ([string]::IsNullOrWhiteSpace($ExpectedPlanSha256)) { $outcome.Reason = 'plan-sha-required'; return $outcome }
+    $validated = Get-ValidatedPlan -Plan $Plan
+    if (-not $validated.Check.Valid) { $outcome.Reason = 'plan-invalid:' + [string]$validated.Check.Reason; return $outcome }
+    $computed = [string]$validated.Check.ComputedSha256
+    $outcome.PlanSha = $computed.ToLowerInvariant()
+    $gate = Get-PlanGateRefusal -Validated $validated -ExpectedPlanSha256 $ExpectedPlanSha256 -Stage5 $Stage5
+    if ($null -ne $gate) { $outcome.Reason = $gate; return $outcome }
+    if (-not $computed.Equals([string]$Context.PlanSha, [System.StringComparison]::OrdinalIgnoreCase)) { $outcome.Reason = 'plan-not-receipt-plan'; return $outcome }
+    $planned = $validated.Index[[string]$Context.Id]
+    if ($null -eq $planned) { $outcome.Reason = 'item-not-in-plan'; return $outcome }
+    if ([string](Get-PlanField -Source $planned -Name 'decision') -cne 'approved') { $outcome.Reason = 'item-undecided'; return $outcome }
+    if ([string](Get-PlanField -Source $planned -Name 'action') -ne 'move' -or [string](Get-PlanField -Source $planned -Name 'recovery') -ne 'quarantine') {
+        $outcome.Reason = 'plan-item-not-quarantine-move'
+    }
+    $outcome
+}
+
+function Remove-Quarantine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ReceiptPath,
+        [switch]$ValidationDone,
+        [scriptblock]$Clock,
+        [string[]]$ExtraDeny = @(),
+        $Plan = $null,
+        [string]$ExpectedPlanSha256,
+        [switch]$Stage5,
+        $ExecutionLog = $null,
+        [string]$Lot = 'unassigned'
+    )
+    $context = Resolve-ReceiptContext -ReceiptPath $ReceiptPath -ExtraDeny $ExtraDeny
+    if (-not $context.Ok) { return New-QuarantineResult -Status 'refused' -Reason $context.Reason }
+    $id = $context.Id
+    $first = $context.First
+    $refuse = { param($Reason) New-QuarantineResult -Status 'refused' -Reason $Reason -Id $id -ReceiptPath $ReceiptPath }
+    $logging = $null -ne $ExecutionLog
+    if (-not $logging -and (Test-ExecutionLogRequired)) { return & $refuse 'log-required' }
+    if ($logging -and ($Lot -notmatch $script:ExecutionLogNamePattern -or $Lot.EndsWith('.'))) { return & $refuse 'invalid-lot' }
+    $gate = Get-QuarantineRemovalGate -Plan $Plan -ExpectedPlanSha256 $ExpectedPlanSha256 -Stage5 ([bool]$Stage5) -Context $context
+    $planSha = [string]$gate.PlanSha
+    $runWide = $planSha.Length -eq 0
+    $payload = [string]$context.Layout.PayloadPlain
+    $amount = $first.bytes
+    $core = @{ ReceiptPath = $ReceiptPath; ExtraDeny = $ExtraDeny }
+    if ($ValidationDone) { $core['ValidationDone'] = $true }
+    if ($null -ne $Clock) { $core['Clock'] = $Clock }
+    if (-not $logging) {
+        if ($null -ne $gate.Reason) { return & $refuse $gate.Reason }
+        return Remove-QuarantineCore @core
+    }
+    if ($null -ne $gate.Reason) {
+        return Register-ExecutionOutcome -Result (& $refuse $gate.Reason) -Log $ExecutionLog -Lot $Lot -Action 'delete' -Status 'refused' -Path $payload -Bytes $amount -Reason $gate.Reason -PlanItemId $id -PlanSha256 $planSha -RunWide:$runWide
+    }
+    $stopped = $true
+    try { $stopped = Test-BatchShouldStop -Log $ExecutionLog -Lot $Lot -PlanSha256 $planSha -RunWide:$runWide } catch { $stopped = $true }
+    if ($stopped) {
+        return Register-ExecutionOutcome -Result (& $refuse 'batch-stopped') -Log $ExecutionLog -Lot $Lot -Action 'delete' -Status 'refused' -Path $payload -Bytes $amount -Reason 'batch-stopped' -PlanItemId $id -PlanSha256 $planSha -RunWide:$runWide
+    }
+    $intent = New-ExecutionIntent -Log $ExecutionLog -Lot $Lot -Action 'delete' -Path $payload -Bytes $amount -PlanItemId $id -PlanSha256 $planSha
+    $core['Intent'] = $intent
+    $result = Remove-QuarantineCore @core
+    $mapped = ConvertTo-RemovalLogStatus -Result $result
+    $attemptId = ''
+    if ($intent.Written) { $attemptId = $intent.AttemptId }
+    Register-ExecutionOutcome -Result $result -Log $ExecutionLog -Lot $Lot -Action 'delete' -Status $mapped.Status -Path $payload -Bytes $amount -Reason $mapped.Reason -PlanItemId $id -AttemptId $attemptId -PlanSha256 $planSha -RunWide:$runWide
 }

@@ -2,105 +2,173 @@
 
 ## [Unreleased]
 
-### Added
-
-- A per-item execution log (`scripts/execution_log.ps1`,
-  `references/execution-log.md`): append-only JSONL with lot, action, path,
-  bytes, backup and status per item, secret-shaped paths recorded only as a
-  count and a short hash, repair of a truncated last line, and
-  `Test-BatchShouldStop` / `Test-ExecutionLogComplete`. `Invoke-SafeDelete`,
-  `Move-ToQuarantine` and `Invoke-QuarantineBatch` take an optional
-  `-ExecutionLog` and `-Lot`, record every outcome and refuse further items of a
-  lot after a failure; without them nothing changes.
-
-## [1.1.0] - 2026-10-20
+Content of the 1.1.0 release, not yet tagged.
 
 ### Added
 
 - A fixed denial core (`scripts/denycore.ps1`, `scripts/denycore.json`): other
   accounts' profiles, the profile root, system roots, `Windows\Installer`,
-  `Package Cache`, `WindowsApps`, secret-shaped names, live links on the path
-  and names with a trailing dot or space are refused. The config only adds.
-- Hashed cleanup plans (`scripts/plan.ps1`): `Invoke-SafeDelete` now needs a
-  plan item, or `-Exempt` for regenerable caches, and refuses a plan or an item
-  that changed since approval. Access denied or unverifiable is `unknown`
-  (doubt), never "absent".
-- Cross-volume quarantine with a JSONL receipt and `Restore-Quarantine`
-  (`scripts/quarantine.ps1`), and allocated-size and free-space measurement
-  with a contamination alert (`scripts/measure.ps1`).
+  `Package Cache`, `WindowsApps`, secret-shaped names, live links on the path,
+  network paths (unless a share root is listed in `allow_unc` of
+  `denycore.json`) and names with a trailing dot or space are refused. The
+  config only adds. Access denied or unverifiable is `unknown` (doubt), never
+  "absent".
+- Hashed cleanup plans, schema 2 (`scripts/plan.ps1`): required hashes of the
+  code, the config and the catalog, an optional `frozen_list_sha256`, and per
+  item a `decision` (`approved`, `rejected`, `pending`) with `decided_by` and
+  `decided_utc`, an `evidence_state` (`ok` or `unknown`) and an
+  `approved_identity` checked by shape for every action without a path. Eleven
+  action ids: `delete`, `move`, `empty-dir-delete`, `git-branch-delete`,
+  `git-update-ref-delete`, `git-push-delete`, `docker-rmi`, `docker-volume-rm`,
+  `docker-builder-prune`, `registry-delete` and `task-delete`. The plan signs
+  integrity, not the owner's approval: only `approved` items execute, a plan with
+  any `pending` item is refused whole (`plan-has-pending`), and the helpers take
+  the plan's hash as `-ExpectedPlanSha256`, the owner's confirmation of the final
+  list. `-Stage5` marks the final stage (a plan that is 100% approved, with the
+  frozen list and the provenance hashes required).
+- Guards on `Invoke-SafeDelete`: it needs an approved plan item or `-Exempt` with
+  a verified catalog entry (`-CatalogId`), refuses a program-owned path (uninstall
+  entry, service or running process, applying the entry's `ownerCheck`) unless
+  the catalog marks it regenerable, re-applies the entry's `minAgeDays`, and runs
+  a handle guard that refuses a path a process holds open (`in-use`) or that it
+  could not scan (`in-use-unknown`). `Move-ToQuarantine` applies the same denial
+  core, owner check and handle guard.
+- Executors for the actions without a path (`scripts/executors.ps1`):
+  `Invoke-PlannedDockerRmi`, `Invoke-PlannedDockerVolumeRm`,
+  `Invoke-PlannedDockerBuilderPrune`, `Invoke-PlannedRegistryDelete` and
+  `Invoke-PlannedTaskDelete`. Each requires the log and the plan's hash, compares
+  the approved identity with the live state, writes the attempt and result lines,
+  runs one fixed command as an argument array and verifies the outcome. Registry
+  keys and task XML are exported into the run's log folder before removal.
+- A per-item, write-ahead execution log (`scripts/execution_log.ps1`,
+  `references/execution-log.md`): append-only JSONL with an `attempt` line before
+  each action and a `result` line after it, secret-shaped paths recorded only as
+  a count and a short hash, repair of a truncated last line,
+  `Test-BatchShouldStop`, `Test-ExecutionLogComplete` and
+  `Resolve-ExecutionLogAttempt` to settle an open attempt. `New-ExecutionLog`
+  refuses a root under a cloud-sync root. `Invoke-SafeDelete`,
+  `Move-ToQuarantine`, `Invoke-QuarantineBatch` and `Remove-Quarantine` take
+  `-ExecutionLog` and `-Lot`, refuse further items of a lot after a failure or an
+  open attempt, and refuse to run without a log unless `require_execution_log` is
+  `false`.
+- Cross-volume quarantine with a JSONL receipt, `Restore-Quarantine` and
+  `Remove-Quarantine` (`scripts/quarantine.ps1`), driven by an approved `move`
+  plan item, and allocated-size and free-space measurement with a contamination
+  alert (`scripts/measure.ps1`).
 - A catalog of recurring cache and log locations (`config/catalog.json`,
   gitignored `config/catalog.local.json`, `references/catalog.md`,
-  `scripts/catalog.py`) and the `app-residue` scope that reads it.
+  `scripts/catalog.py`) and the `app-residue` scope that reads it. Entries that
+  share a parent with data that is not regenerable (Poetry, Gradle, the Claude
+  desktop app) name the safe children and mark the dangerous sibling
+  `neverTouch`.
 - A discovery methodology (`references/discovery.md`) and a pure residue
   classifier (`scripts/owner.py`): a program with an uninstall entry, a service
   or a running process is never a candidate, and "installed owner, idle" is
-  information only (`stale_owner_days`).
+  information only (`stale_owner_days`). The discovery reference also defines the
+  simulation protocol: only a fetch without prune, a throwaway clone outside
+  every target and sync root, and the files in the report folder are written, and
+  free space is measured before and after.
 - `scripts/git_predicates.py`: branch classification (merged, squash-merged,
-  remote), bundle-first deletion, orphan worktrees, unpublished commits and a
-  live-session guard. New scopes `branches` and `worktrees`.
+  remote), plan-gated bundle-first deletion (`delete` needs `--plan`,
+  `--expected-plan-sha256`, `--execution-log` and `--cold-storage-root`, has no
+  `--branch`, and refuses an item whose ref moved), orphan worktrees,
+  unpublished commits and a live-session guard, plus a cold-storage gate (outside
+  git, outside cloud-sync roots, no broad read grant). New scopes `branches` and
+  `worktrees`.
 - New scopes `docker` (images, volumes and build cache by identifier; never a
   collective prune) and `optimize` (trim or defragment only the volumes that
   changed), both outside `all`; and `report`, a dry run of every scope with an
   auditable line per candidate, rendered by `scripts/report.py`.
 - A rule that doubt becomes a question: every `review`, `unknown` or user
-  decision candidate is asked, and the skill refuses to execute while one has no
-  decision.
+  decision candidate is asked, and a plan with an undecided item is refused.
 - New config keys with explicit defaults: `worktree_roots`,
-  `live_session_guard`, `docker_keep_images`, `stale_owner_days`,
-  `catalog_path`, `catalog_local_path`, `defrag_threshold_percent`.
+  `live_session_guard`, `docker_keep_images`, `registry_delete_allow`,
+  `stale_owner_days`, `catalog_path`, `catalog_local_path`,
+  `defrag_threshold_percent`, `require_execution_log`, `in_use_guard`,
+  `in_use_max_pending`, `in_use_budget_seconds` and `in_use_cache_seconds`.
+- `SETUP.md`: guidance on least privilege (simulate in a normal session, elevate
+  only the steps that need it, in separate batches), an optional `PreToolUse`
+  hook that blocks the forbidden commands (not installed by the skill), the
+  executors by action, the approval token, and section 12, a walk-through from
+  `report` to a first batch (the formats of the three report inputs, building the
+  plan after the owner's answers, delete, move, the executors, branches, logs and
+  resuming). `docs/design-notes.md` lists the known limitations and residual
+  risks.
+- Consistency tests: every plan action id appears in the closed action list of
+  `SKILL.md` and has an executor or a documented manual path, no forbidden command
+  appears in a reference, a script or a code example, the key phrase on forced
+  branch deletion is identical in three files, and every PowerShell function,
+  parameter and Python option that a documentation example shows exists in the
+  scripts.
 
 ### Changed
 
-- `git branch -D` is now allowed in exactly one place: the squash-merge section
-  of `references/projects.md`, after a verified `git bundle`, rules 1 to 3 and
-  the R rule. `SKILL.md`, `SETUP.md` and `README.md` repeat the same sentence,
-  and a test pins it. Every other scope and reference still forbids it.
-- A closed list of actions applies to every scope: the delete helper, the
-  quarantine move, `git branch -d`, `docker rmi` and `docker volume rm` by
-  identifier, an age-filtered `docker builder prune` and single-key registry
-  removal. `git clean`, `git gc`, `git reflog expire`, `git remote prune`,
-  `takeown`, `icacls`, `cipher`, a collective Docker prune and `wsl`
-  unregister or shutdown are never run, and a test checks every reference.
-  The `claude`, `agents` and `machine` references use the helper instead of
-  raw `rm -rf`, `find -delete` and `Remove-Item`; `git fetch` no longer prunes;
-  `file-history` is no longer exempt.
-- The registry scope may remove a key, under the R rule, one key at a time,
-  after its own export; it never asks for elevation or takes ownership.
-- The example config lists `drives` as `["C", "D"]`, and `scratch_max_age_days`
-  drops from 45 to 30. `.gitignore` keeps `data/` ignored except
-  `data/repos.example.json`.
-- `Remove-EmptyFolders` and `Test-ProtectedPath` use the denial core;
-  `protected_paths` match on path boundaries and accept `*` and `?`.
-
-### Changed (earlier, never released)
-
+- `SKILL.md` no longer pre-authorizes `Bash` and `PowerShell` in
+  `allowed-tools`; it lists `Read`, `Write` and `AskUserQuestion`, and says that
+  `Write` is for the work folder only.
+- A closed list of actions applies to every scope and names the real commands
+  and the function that runs each one: the delete helper, the quarantine move,
+  `empty-dir-delete` for an empty folder, the OID-pinned `git update-ref -d` and
+  the lease-pinned `git push <remote> --delete` through `git_predicates.py
+  delete`, `docker rmi` and `docker volume rm` by identifier, an age-filtered
+  `docker builder prune`, single-key registry removal after its own export and
+  one scheduled task whose executable is gone. A typed `git branch -d` is a
+  manual action of the user that no helper runs. `git clean`, `git gc`,
+  `git reflog expire`, `git remote prune`, worktree changes, `takeown`, `icacls`,
+  `cipher`, a collective Docker prune and `wsl` unregister or shutdown are never
+  run, and a test checks every reference, script and code example.
+- The forced form of branch deletion is allowed in exactly one place: the squash-merge section of
+  `references/projects.md`, after a verified `git bundle`, rules 1 to 3 and the
+  R rule, and only as a manual action of the user: the skill and its helper never
+  type it. `SKILL.md`, `SETUP.md` and `README.md` repeat the same sentence, and a
+  test pins it. Every other scope and reference still forbids it.
+- `-Exempt` needs a verified catalog entry (`-CatalogId`) and deletes exactly the
+  folder the entry names; the catalog defaults to `config.catalog_path`. A step
+  without an entry runs as a plan item. The R rule's only exemption is that
+  delete.
+- `Remove-EmptyFolders` only lists candidates; each folder goes through its own
+  `empty-dir-delete` item and is refused if it is no longer empty.
+- The registry scope removes a key, or a scheduled task whose executable is gone,
+  under the R rule, one item at a time, through its executor and after its own
+  export; it never asks for elevation or takes ownership. BCD entries and orphan
+  profile keys are report-only.
+- `all` is destructive and needs its list confirmed: it includes `claude`,
+  `agents`, `checks`, `dev-caches`, `appdata`, `app-residue`, `games`,
+  `cold-storage` and `empty-folders`, and excludes `projects`, `branches`,
+  `worktrees`, `docker`, `system`, `onedrive`, `registry`, `organize`,
+  `update-tools`, `optimize` and `report`.
+- Dehydration, compression, junctions, relocation of caches, the removal of
+  plaintext secret files and the truncation of logs are no longer steps of the
+  skill: it reports them and the user acts. Advice to end processes that hold a
+  path is gone; the holder is reported instead.
 - `SKILL.md` is now a router (safety rules, scope table, agent portability);
   each scope's procedure moved to `references/<scope>.md`, and the final
   summary template (`references/output-template.md`) is in Brazilian
-  Portuguese.
-- A bare `/maintenance` runs nothing: it lists the scopes and asks. `all`
-  needs confirmation and excludes `projects`, `system`, `onedrive`,
-  `registry`, `organize` and `update-tools`.
-- `projects` is safe by default: no `git clean -x` (dry-run list, then
-  confirmed `git clean -fd`), no stash, no `git reflog expire`, no
-  `git gc --prune=now`, linked worktrees skipped, only branches merged into
-  the target deleted with `git branch -d`, original branch restored.
-- The target branch is configurable (`target_branch`, default the remote
-  default branch) and `protected_branches` is never deleted.
+  Portuguese. A bare `/maintenance` runs nothing: it lists the scopes and asks.
+- `projects` is safe by default: no `git clean`, no stash, no `git reflog expire`,
+  no `git gc`, linked worktrees skipped, only branches proven merged deleted from
+  an approved plan, `git fetch` without prune, original branch restored.
+  `file-history` is no longer exempt, and the `claude`, `agents` and `machine`
+  references use the helper instead of raw `rm -rf`, `find -delete` and
+  `Remove-Item`.
+- The target branch is configurable (`target_branch`, default the remote default
+  branch) and `protected_branches` is never deleted.
 - Section 2.4 is a report built on the workbench `skills_sync.py` preview;
   `synced/` and links are protected, and a broken link is removed only with
-  `[IO.Directory]::Delete(path, $false)`.
-- The R rule lists its exempt categories explicitly; every other deletion
-  needs confirmation.
-- New `agents` scope for `~/.codex`, `~/.agents`, `~/.gemini`, `~/.cursor`.
-- `secrets_file` replaced by `secrets_check_command`; plaintext
-  `credentials.env*` files are reported as residue.
+  `[IO.Directory]::Delete(path, $false)`. `Invoke-SafeDelete` removes a link
+  without recursing into its target.
 - `winget` upgrades list first and upgrade only approved packages.
+- New `agents` scope for `~/.codex`, `~/.agents`, `~/.gemini`, `~/.cursor`;
+  `secrets_file` replaced by `secrets_check_command`, and plaintext
+  `credentials.env*` files are reported as residue.
 - `Import-MaintenanceConfig` no longer falls back to the example config; it
-  returns `$null` and scopes report `not configured`.
-- `Invoke-SafeDelete` removes a link without recursing into its target.
-- The repository hygiene test reads its deny-list from a local, gitignored
-  file or environment variable and skips when none is present.
+  returns `$null` and scopes report `not configured`. `Test-ProtectedPath` uses the
+  denial core, and `protected_paths` match on path boundaries and accept `*` and
+  `?`.
+- The example config lists `drives` as `["C", "D"]`, and `scratch_max_age_days`
+  drops from 45 to 30. `.gitignore` keeps `data/` ignored except
+  `data/repos.example.json`. The repository hygiene test reads its deny-list from
+  a local, gitignored file or environment variable and skips when none is present.
 
 ## [1.0.0] - 2026-08-25
 

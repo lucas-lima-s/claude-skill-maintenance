@@ -96,7 +96,14 @@ def test_new_keys_have_explicit_agreed_defaults():
     assert config["catalog_path"] == "config/catalog.json"
     assert config["catalog_local_path"] == "config/catalog.local.json"
     assert config["defrag_threshold_percent"] == 10
+    assert config["require_execution_log"] is True
+    assert config["in_use_guard"] is True
+    assert config["in_use_max_pending"] == 64
+    assert config["in_use_budget_seconds"] == 60
+    assert config["in_use_cache_seconds"] == 60
+    assert config["in_use_probe_max_files"] == 200
     assert "cold_storage_root" not in config
+    assert "allow_unc" not in config
 
 
 def test_catalog_paths_are_relative_and_the_tracked_catalog_exists():
@@ -123,9 +130,54 @@ def test_setup_documents_each_new_key_with_its_default():
         "catalog_local_path": "config/catalog.local.json",
         "defrag_threshold_percent": "Defaults to `10`",
         "scratch_max_age_days": "Defaults to `30`",
+        "require_execution_log": "Defaults to `true`",
+        "in_use_guard": "Defaults to `true`",
+        "in_use_max_pending": "Defaults to `64`",
+        "in_use_budget_seconds": "Defaults to `60`",
+        "in_use_cache_seconds": "Defaults to `60`",
+        "in_use_probe_max_files": "Defaults to `200`",
     }
     for key, marker in expectations.items():
         assert marker in rows[key], key
+
+
+def test_the_example_matches_the_defaults_the_code_uses():
+    helpers = (ROOT / "scripts" / "cleanup_helpers.ps1").read_text(encoding="utf-8")
+    config = load_config()
+    for variable, key in (
+        ("InUseMaxPending", "in_use_max_pending"),
+        ("InUseBudgetSeconds", "in_use_budget_seconds"),
+        ("HandleSnapshotTtlSeconds", "in_use_cache_seconds"),
+        ("InUseProbeMaxFiles", "in_use_probe_max_files"),
+    ):
+        match = re.search(rf"\$script:{variable}\s*=\s*(\d+)", helpers)
+        assert match is not None, variable
+        assert int(match.group(1)) == config[key], key
+
+
+def test_every_config_key_the_scripts_read_is_in_the_example():
+    config = load_config()
+    found: set[str] = set()
+    patterns = (
+        r"\$config\.PSObject\.Properties\['([a-z_]+)'\]",
+        r"-Name '(in_use_[a-z_]+)'",
+        r"\$cfg\.([a-z_]+)",
+        r"\(Get-MaintenanceConfig\)\.([a-z_]+)",
+        r"\$config\.(?!PSObject)([a-z_]+)",
+    )
+    for script in sorted((ROOT / "scripts").glob("*.ps1")):
+        text = script.read_text(encoding="utf-8")
+        for pattern in patterns:
+            found.update(re.findall(pattern, text))
+    assert {"in_use_guard", "in_use_max_pending", "require_execution_log", "catalog_path", "drives"} <= found
+    assert found <= set(config), sorted(found - set(config))
+
+
+def test_allow_unc_is_documented_as_a_denycore_key_and_not_a_config_key():
+    deny = json.loads((ROOT / "scripts" / "denycore.json").read_text(encoding="utf-8"))
+    assert deny["allow_unc"] == []
+    assert "allow_unc" not in setup_documented_keys()
+    assert "allow_unc" in SETUP_PATH.read_text(encoding="utf-8")
 
 
 def test_gitignore_keeps_local_data_out_and_only_the_example_in():
@@ -145,3 +197,18 @@ def test_gitignore_keeps_local_data_out_and_only_the_example_in():
     assert set(example) == {"repos"}
     for item in example["repos"]:
         assert re.fullmatch(r"<[a-z-]+>", item), item
+
+
+def test_the_readme_example_block_matches_the_example_file():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```json\n(.*?)\n```", readme, re.DOTALL)
+    parsed = [json.loads(block) for block in blocks if '"drives"' in block]
+    assert len(parsed) == 1
+    assert parsed[0] == load_config()
+
+
+def test_every_example_key_is_read_by_a_script_or_taught_by_a_reference():
+    scripts = "\n".join(path.read_text(encoding="utf-8") for path in sorted((ROOT / "scripts").glob("*.ps1")))
+    references = "\n".join(path.read_text(encoding="utf-8") for path in sorted((ROOT / "references").glob("*.md")))
+    for key in load_config():
+        assert key in scripts or f"config.{key}" in references or f"`{key}`" in references, f"{key} is dead config"

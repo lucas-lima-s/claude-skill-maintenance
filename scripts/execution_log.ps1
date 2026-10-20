@@ -13,6 +13,46 @@ $script:ExecutionLogFinalStatuses = @('ok', 'skipped', 'failed', 'refused')
 $script:ExecutionLogStopStatuses = @('failed', 'unknown')
 $script:ExecutionLogReasonLimit = 240
 $script:ExecutionLogClock = { [datetime]::UtcNow }
+$script:ExecutionLogPhases = @('', 'attempt', 'result', 'reconciled')
+$script:ExecutionLogAttemptIdPattern = '^[A-Za-z0-9-]{8,64}$'
+$script:ExecutionLogRequirement = $null
+
+function Test-ExecutionLogRequired {
+    if ($null -ne $script:ExecutionLogRequirement) { return [bool]$script:ExecutionLogRequirement }
+    if (-not (Get-Command -Name Get-MaintenanceConfig -ErrorAction SilentlyContinue)) { return $true }
+    $config = $null
+    try { $config = Get-MaintenanceConfig } catch { return $true }
+    if ($null -eq $config) { return $true }
+    $property = $config.PSObject.Properties['require_execution_log']
+    if ($null -eq $property) { return $true }
+    if ($property.Value -is [bool] -and -not $property.Value) { return $false }
+    return $true
+}
+
+function New-ExecutionAttemptId {
+    [guid]::NewGuid().ToString('N')
+}
+
+function Get-EntryField {
+    param($Entry, [string]$Name)
+    if ($null -eq $Entry) { return $null }
+    $property = $Entry.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    $property.Value
+}
+
+function Get-ExecutionLogOpenAttempts {
+    param([object[]]$Entries)
+    $open = [ordered]@{}
+    foreach ($entry in @($Entries)) {
+        $id = [string](Get-EntryField -Entry $entry -Name 'attempt_id')
+        if ($id.Length -eq 0) { continue }
+        $phase = [string](Get-EntryField -Entry $entry -Name 'phase')
+        if ($phase -eq 'attempt') { $open[$id] = $entry }
+        elseif ($phase -eq 'result' -or $phase -eq 'reconciled') { $open.Remove($id) }
+    }
+    @($open.Values)
+}
 
 function Get-ExecutionLogTime {
     param([scriptblock]$Clock)
@@ -44,12 +84,19 @@ function New-ExecutionLog {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Root,
-        [Parameter(Mandatory)][string]$RunId
+        [Parameter(Mandatory)][string]$RunId,
+        [string[]]$SyncRoots
     )
     if ($RunId -notmatch $script:ExecutionLogNamePattern -or $RunId.EndsWith('.')) { throw 'execution log refused: invalid-run-id' }
     $rootVerdict = Test-DenyPath -Path $Root
     if ($rootVerdict.Denied) { throw "execution log refused: root-denied:$($rootVerdict.Reason)" }
     $rootPlain = $rootVerdict.Path
+    if (-not $PSBoundParameters.ContainsKey('SyncRoots')) { $SyncRoots = Get-DefaultSyncRoots }
+    try { $resolvedSyncRoots = @(Resolve-SyncRoots -Roots $SyncRoots) }
+    catch { throw 'execution log refused: sync-root-invalid' }
+    foreach ($syncRoot in $resolvedSyncRoots) {
+        if (Test-PathBoundaryPrefix -Path $rootPlain -Prefix $syncRoot) { throw 'execution log refused: root-synced' }
+    }
     $rootProbe = ConvertTo-ProbePath -Path $rootPlain
     if ($null -eq $rootProbe -or -not [System.IO.Directory]::Exists($rootProbe)) { throw 'execution log refused: root-missing' }
     $directoryPlain = $rootPlain.TrimEnd([char]'\') + '\maintenance\' + $RunId
@@ -126,7 +173,8 @@ function ConvertTo-ExecutionLogReason {
 function New-ExecutionLogRecord {
     param(
         $Log, [string]$Lot, [string]$Action, [string]$Status, [string]$Path, $Bytes,
-        [string]$Backup, [string]$Reason, [string]$PlanItemId, [datetime]$Now
+        [string]$Backup, [string]$Reason, [string]$PlanItemId, [datetime]$Now,
+        [string]$AttemptId = '', [string]$Phase = '', [string]$PlanSha256 = ''
     )
     $amount = $null
     if ($null -ne $Bytes -and -not ([string]::IsNullOrWhiteSpace([string]$Bytes))) {
@@ -151,6 +199,11 @@ function New-ExecutionLogRecord {
     if ($pathFields['path_redacted']) { $literals += $Path }
     if ($backupFields['backup_redacted']) { $literals += $Backup }
     $record['reason'] = ConvertTo-ExecutionLogReason -Reason $Reason -Literals $literals
+    if ($AttemptId.Length -gt 0) {
+        $record['attempt_id'] = $AttemptId
+        $record['phase'] = $Phase
+    }
+    if ($PlanSha256 -match '^[0-9A-Fa-f]{64}$') { $record['plan_sha256'] = $PlanSha256.ToLowerInvariant() }
     $record
 }
 
@@ -214,14 +267,20 @@ function Add-ExecutionLogEntry {
         [Parameter(Mandatory)][ValidateSet('ok', 'skipped', 'failed', 'refused', 'unknown')][string]$Status,
         [string]$Reason = '',
         [string]$PlanItemId = '',
-        [scriptblock]$Clock
+        [scriptblock]$Clock,
+        [string]$AttemptId = '',
+        [string]$Phase = '',
+        [string]$PlanSha256 = ''
     )
     Assert-ExecutionLogObject -Log $Log
     if ($Lot -notmatch $script:ExecutionLogNamePattern -or $Lot.EndsWith('.')) { throw 'invalid lot' }
+    if ($Phase -notin $script:ExecutionLogPhases) { throw 'invalid phase' }
+    if ($AttemptId.Length -gt 0 -and $AttemptId -notmatch $script:ExecutionLogAttemptIdPattern) { throw 'invalid attempt id' }
+    if ($Phase.Length -gt 0 -and $AttemptId.Length -eq 0) { throw 'phase requires an attempt id' }
     $probe = ConvertTo-ProbePath -Path ([string]$Log.Path)
     if ($null -eq $probe -or -not [System.IO.File]::Exists($probe)) { throw 'execution log missing' }
     $now = Get-ExecutionLogTime -Clock $Clock
-    $record = New-ExecutionLogRecord -Log $Log -Lot $Lot -Action $Action.ToLowerInvariant() -Status $Status.ToLowerInvariant() -Path $Path -Bytes $Bytes -Backup $Backup -Reason $Reason -PlanItemId $PlanItemId -Now $now
+    $record = New-ExecutionLogRecord -Log $Log -Lot $Lot -Action $Action.ToLowerInvariant() -Status $Status.ToLowerInvariant() -Path $Path -Bytes $Bytes -Backup $Backup -Reason $Reason -PlanItemId $PlanItemId -Now $now -AttemptId $AttemptId -Phase $Phase -PlanSha256 $PlanSha256
     $text = (ConvertTo-CanonicalJson -Value $record) + "`n"
     if ((Repair-ExecutionLogTail -LogProbe $probe) -eq 'discarded') {
         $marker = New-ExecutionLogRecord -Log $Log -Lot $Lot -Action 'skip' -Status 'unknown' -Path '' -Bytes $null -Backup '' -Reason 'truncated-tail-discarded' -PlanItemId '' -Now $now
@@ -270,17 +329,32 @@ function Read-ExecutionLog {
     [pscustomobject]@{ Entries = $entries.ToArray(); Corrupt = $corrupt; TruncatedTail = $truncatedTail }
 }
 
+function Test-ExecutionLogSameScope {
+    param($Entry, [string]$Lot, [string]$PlanSha256, [bool]$RunWide = $false)
+    if ($RunWide) { return $true }
+    if ([string]$Entry.lot -eq $Lot) { return $true }
+    if ($PlanSha256.Length -eq 0) { return $false }
+    $recorded = [string](Get-EntryField -Entry $Entry -Name 'plan_sha256')
+    return $recorded.Length -gt 0 -and $recorded.Equals($PlanSha256, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
 function Test-BatchShouldStop {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Log,
-        [Parameter(Mandatory)][string]$Lot
+        [Parameter(Mandatory)][string]$Lot,
+        [string]$PlanSha256 = '',
+        [switch]$RunWide
     )
     $content = Read-ExecutionLog -Log $Log
     if ($content.Corrupt -gt 0 -or $content.TruncatedTail) { return $true }
     foreach ($entry in $content.Entries) {
-        if ([string]$entry.lot -ne $Lot) { continue }
+        if (-not (Test-ExecutionLogSameScope -Entry $entry -Lot $Lot -PlanSha256 $PlanSha256 -RunWide ([bool]$RunWide))) { continue }
+        if ([string](Get-EntryField -Entry $entry -Name 'phase') -eq 'attempt') { continue }
         if ([string]$entry.status -in $script:ExecutionLogStopStatuses) { return $true }
+    }
+    foreach ($attempt in @(Get-ExecutionLogOpenAttempts -Entries $content.Entries)) {
+        if (Test-ExecutionLogSameScope -Entry $attempt -Lot $Lot -PlanSha256 $PlanSha256 -RunWide ([bool]$RunWide)) { return $true }
     }
     return $false
 }
@@ -292,12 +366,16 @@ function Get-ExecutionLogSummary {
     $totals = [pscustomobject]@{ ok = 0; skipped = 0; failed = 0; refused = 0; unknown = 0 }
     $lots = [ordered]@{}
     [long]$bytes = 0
+    $openAttempts = @(Get-ExecutionLogOpenAttempts -Entries $content.Entries)
+    $recorded = 0
     foreach ($entry in $content.Entries) {
         $name = [string]$entry.lot
         if (-not $lots.Contains($name)) {
-            $lots[$name] = [pscustomobject]@{ Lot = $name; Total = 0; Bytes = [long]0; ok = 0; skipped = 0; failed = 0; refused = 0; unknown = 0; Stopped = $false }
+            $lots[$name] = [pscustomobject]@{ Lot = $name; Total = 0; Bytes = [long]0; ok = 0; skipped = 0; failed = 0; refused = 0; unknown = 0; Stopped = $false; OpenAttempts = 0 }
         }
         $lot = $lots[$name]
+        if ([string](Get-EntryField -Entry $entry -Name 'phase') -eq 'attempt') { continue }
+        $recorded++
         $status = [string]$entry.status
         $lot.Total++
         if ($null -ne $lot.PSObject.Properties[$status]) { $lot.$status++ }
@@ -308,11 +386,17 @@ function Get-ExecutionLogSummary {
             $bytes += [long]$entry.bytes
         }
     }
+    foreach ($attempt in $openAttempts) {
+        $lot = $lots[[string]$attempt.lot]
+        $lot.OpenAttempts++
+        $lot.Stopped = $true
+    }
     [pscustomobject]@{
-        Total         = $content.Entries.Count
+        Total         = $recorded
         Bytes         = $bytes
         ByStatus      = $totals
         Lots          = @($lots.Values)
+        OpenAttempts  = $openAttempts.Count
         Corrupt       = $content.Corrupt
         TruncatedTail = $content.TruncatedTail
     }
@@ -391,19 +475,87 @@ function Register-ExecutionOutcome {
         $Bytes = $null,
         [string]$Backup = '',
         [string]$Reason = '',
-        [string]$PlanItemId = ''
+        [string]$PlanItemId = '',
+        [string]$AttemptId = '',
+        [string]$PlanSha256 = '',
+        [switch]$RunWide
     )
     $logged = $false
     $logError = $null
     $stopped = $true
+    $phase = ''
+    if ($AttemptId.Length -gt 0) { $phase = 'result' }
     try {
-        Add-ExecutionLogEntry -Log $Log -Lot $Lot -Action $Action -Path $Path -Bytes $Bytes -Backup $Backup -Status $Status -Reason $Reason -PlanItemId $PlanItemId | Out-Null
+        Add-ExecutionLogEntry -Log $Log -Lot $Lot -Action $Action -Path $Path -Bytes $Bytes -Backup $Backup -Status $Status -Reason $Reason -PlanItemId $PlanItemId -AttemptId $AttemptId -Phase $phase -PlanSha256 $PlanSha256 | Out-Null
         $logged = $true
-        $stopped = Test-BatchShouldStop -Log $Log -Lot $Lot
+        $stopped = Test-BatchShouldStop -Log $Log -Lot $Lot -PlanSha256 $PlanSha256 -RunWide:$RunWide
     }
     catch { $logError = [string]$_.Exception.Message }
     $Result | Add-Member -NotePropertyName Logged -NotePropertyValue $logged -Force
     $Result | Add-Member -NotePropertyName LogError -NotePropertyValue $logError -Force
     $Result | Add-Member -NotePropertyName BatchStopped -NotePropertyValue $stopped -Force
     $Result
+}
+
+function New-ExecutionIntent {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Log,
+        [Parameter(Mandatory)][string]$Lot,
+        [Parameter(Mandatory)][string]$Action,
+        [string]$Path = '',
+        $Bytes = $null,
+        [string]$Backup = '',
+        [string]$PlanItemId = '',
+        [string]$PlanSha256 = '',
+        [string]$Reason = 'attempt'
+    )
+    [pscustomobject]@{
+        Log        = $Log
+        Lot        = $Lot
+        Action     = $Action
+        AttemptId  = New-ExecutionAttemptId
+        Path       = $Path
+        Bytes      = $Bytes
+        Backup     = $Backup
+        PlanItemId = $PlanItemId
+        PlanSha256 = $PlanSha256
+        Reason     = $Reason
+        Written    = $false
+    }
+}
+
+function Write-ExecutionIntent {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Intent)
+    $reason = 'attempt'
+    $reasonProperty = $Intent.PSObject.Properties['Reason']
+    if ($null -ne $reasonProperty -and -not [string]::IsNullOrWhiteSpace([string]$reasonProperty.Value)) { $reason = [string]$reasonProperty.Value }
+    Add-ExecutionLogEntry -Log $Intent.Log -Lot $Intent.Lot -Action $Intent.Action -Path $Intent.Path -Bytes $Intent.Bytes -Backup $Intent.Backup -Status unknown -Reason $reason -PlanItemId $Intent.PlanItemId -AttemptId $Intent.AttemptId -Phase attempt -PlanSha256 ([string]$Intent.PlanSha256) | Out-Null
+    $Intent.Written = $true
+}
+
+function Resolve-ExecutionLogAttempt {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Log,
+        [Parameter(Mandatory)][string]$AttemptId,
+        [Parameter(Mandatory)][ValidateSet('ok', 'skipped', 'failed')][string]$Outcome,
+        [Parameter(Mandatory)][string]$Reason,
+        [scriptblock]$Clock
+    )
+    if ([string]::IsNullOrWhiteSpace($Reason)) { throw 'a reconciliation reason is required' }
+    $content = Read-ExecutionLog -Log $Log
+    $attempt = @(Get-ExecutionLogOpenAttempts -Entries $content.Entries) | Where-Object { [string]$_.attempt_id -eq $AttemptId } | Select-Object -First 1
+    if ($null -eq $attempt) { throw 'attempt-not-open' }
+    $path = ''
+    if ($null -ne $attempt.path -and -not $attempt.path_redacted) { $path = [string]$attempt.path }
+    $backup = ''
+    if ($null -ne $attempt.backup -and -not $attempt.backup_redacted) { $backup = [string]$attempt.backup }
+    $planItem = ''
+    if ($null -ne $attempt.plan_item_id) { $planItem = [string]$attempt.plan_item_id }
+    $amount = $null
+    if ($null -ne $attempt.bytes) { $amount = [long]$attempt.bytes }
+    $planSha = [string](Get-EntryField -Entry $attempt -Name 'plan_sha256')
+    Add-ExecutionLogEntry -Log $Log -Lot ([string]$attempt.lot) -Action ([string]$attempt.action) -Path $path -Bytes $amount -Backup $backup -Status $Outcome -Reason ('reconciled: ' + $Reason) -PlanItemId $planItem -Clock $Clock -AttemptId $AttemptId -Phase reconciled -PlanSha256 $planSha
 }

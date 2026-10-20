@@ -1,9 +1,13 @@
+# ruff: noqa: E501
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
+import time
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -21,14 +25,70 @@ def ps_quote(value: Path | str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def run_helper(body: str) -> subprocess.CompletedProcess:
+def run_helper(body: str, prelude: str = "", env: dict | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["pwsh", "-NoProfile", "-Command", f". {ps_quote(SCRIPT)}; {body}"],
+        ["pwsh", "-NoProfile", "-Command", f". {ps_quote(SCRIPT)}; {prelude}{body}"],
         capture_output=True,
         text=True,
         check=False,
         cwd=str(ROOT),
+        env={**os.environ, **(env or {})},
     )
+
+
+ISOLATED_HELPERS = r"""
+function Add-Approval([hashtable]$Item) {
+    $defaults = @{ decision = 'approved'; decided_by = 'reviewer'; decided_utc = '2026-10-20T10:00:00.0000000Z'; evidence_state = 'ok' }
+    foreach ($key in $defaults.Keys) { if (-not $Item.ContainsKey($key)) { $Item[$key] = $defaults[$key] } }
+    $Item
+}
+function New-TestPlan {
+    param($Path, $Items)
+    $hashes = Get-CurrentProvenanceHashes -ConfigPath $cfgFile -CatalogPath $catFile
+    New-CleanupPlan -Path $Path -Items @($Items | ForEach-Object { Add-Approval $_ }) -CodeSha256 $hashes.code -ConfigSha256 $hashes.config -CatalogSha256 $hashes.catalog -SyncRoots @() -Force
+}
+"""
+
+
+def isolated(tmp_path: Path, **config) -> tuple[str, dict, Path]:
+    support = tmp_path / "support"
+    support.mkdir(exist_ok=True)
+    config_file = support / "maintenance.json"
+    catalog_file = support / "catalog.json"
+    settings = {"require_execution_log": False, "in_use_guard": False, "catalog_path": str(catalog_file)}
+    settings.update(config)
+    config_file.write_text(json.dumps(settings), encoding="utf-8")
+    entry = {
+        "id": "c-any",
+        "pattern": "%REPOS_ROOT%\\**",
+        "type": "cache",
+        "minAgeDays": 30,
+        "exempt": True,
+        "regenCost": "low",
+        "ownerCheck": "process",
+        "neverTouch": False,
+        "lastVerified": date.today().isoformat(),
+        "status": "verified",
+        "notes": "test entry",
+    }
+    catalog_file.write_text(json.dumps({"schemaVersion": 1, "entries": [entry]}), encoding="utf-8")
+    helpers_file = support / "helpers.ps1"
+    helpers_file.write_text(ISOLATED_HELPERS, encoding="utf-8")
+    prelude = (
+        f"$cfgFile = {ps_quote(config_file)}; $catFile = {ps_quote(catalog_file)}; "
+        "$script:MaintenanceConfigPath = $cfgFile; "
+        "$script:UninstallProvider = { @() }; $script:ServiceProvider = { @() }; $script:ProcessProvider = { @() }; "
+        f". {ps_quote(helpers_file)}; "
+    )
+    return prelude, {"SKILLS_REPOS_ROOT": str(tmp_path)}, catalog_file
+
+
+def age(path: Path, days: int = 90) -> None:
+    stamp = time.time() - days * 86400
+    for dirpath, _dirnames, filenames in os.walk(path, topdown=False):
+        for name in filenames:
+            os.utime(os.path.join(dirpath, name), (stamp, stamp))
+        os.utime(dirpath, (stamp, stamp))
 
 
 def json_output(result: subprocess.CompletedProcess):
@@ -94,15 +154,23 @@ def test_protected_paths_match_on_boundaries_and_globs(tmp_path):
     }
 
 
-def test_safe_delete_requires_a_plan_item_or_exempt(tmp_path):
+def test_safe_delete_requires_a_plan_item_or_a_catalogued_exemption(tmp_path):
+    prelude, env, catalog = isolated(tmp_path)
     victim = tmp_path / "victim"
     victim.mkdir()
     (victim / "f.txt").write_text("x", encoding="utf-8")
-    result = run_helper(f"(Invoke-SafeDelete -Path {ps_quote(victim)}).Status")
+    age(victim)
+    result = run_helper(f"(Invoke-SafeDelete -Path {ps_quote(victim)}).Status", prelude, env)
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == "NO-PLAN"
     assert (victim / "f.txt").exists()
-    result = run_helper(f"(Invoke-SafeDelete -Path {ps_quote(victim)} -Exempt).Status")
+    result = run_helper(
+        f"$r = Invoke-SafeDelete -Path {ps_quote(victim)} -Exempt; $r.Status + '|' + $r.Reason", prelude, env
+    )
+    assert result.stdout.strip() == "REFUSED|exempt-not-in-catalog"
+    assert (victim / "f.txt").exists()
+    exempt = f"-Exempt -CatalogId 'c-any' -CatalogPath {ps_quote(catalog)}"
+    result = run_helper(f"(Invoke-SafeDelete -Path {ps_quote(victim)} {exempt}).Status", prelude, env)
     assert result.stdout.strip() == "removed"
     assert not victim.exists()
 
@@ -115,12 +183,13 @@ def test_safe_delete_follows_the_plan_and_refuses_drift_and_other_paths(tmp_path
         folder.mkdir()
         (folder / "data.bin").write_bytes(b"x" * 64)
     plan_file = tmp_path / "plan.json"
+    prelude, env, _catalog = isolated(tmp_path)
     items = (
         f"@(@{{ id = 'a'; path = {ps_quote(first)}; action = 'delete'; recovery = 'regenerable' }}, "
         f"@{{ id = 'b'; path = {ps_quote(second)}; action = 'delete'; recovery = 'regenerable' }})"
     )
     body = (
-        f"$plan = New-CleanupPlan -Path {ps_quote(plan_file)} -Items {items}; "
+        f"$plan = New-TestPlan -Path {ps_quote(plan_file)} -Items {items}; "
         f"[IO.File]::WriteAllBytes({ps_quote(second / 'data.bin')}, [byte[]](1..200)); "
         "$results = [ordered]@{ "
         f"drift = (Invoke-SafeDelete -Path {ps_quote(second)} -Plan $plan -ItemId 'b'); "
@@ -132,12 +201,12 @@ def test_safe_delete_follows_the_plan_and_refuses_drift_and_other_paths(tmp_path
         "foreach ($k in $results.Keys) { $summary[$k] = @($results[$k].Status, $results[$k].Reason) }; "
         "ConvertTo-Json -InputObject $summary -Compress"
     )
-    summary = json_output(run_helper(body))
+    summary = json_output(run_helper(body, prelude, env))
     assert summary["drift"][0] == "REFUSED"
     assert "size-changed" in summary["drift"][1]
     assert summary["wrong_path"][0] == "REFUSED"
     assert summary["no_item"] == ["REFUSED", "item-id-required"]
-    assert summary["unknown_item"][0] == "REFUSED"
+    assert summary["unknown_item"] == ["REFUSED", "item-not-in-plan"]
     assert summary["good"][0] == "removed"
     assert not first.exists()
     assert second.exists()
@@ -145,20 +214,22 @@ def test_safe_delete_follows_the_plan_and_refuses_drift_and_other_paths(tmp_path
 
 
 def test_safe_delete_refuses_deny_core_paths_even_when_exempt(tmp_path):
+    prelude, env, catalog = isolated(tmp_path)
     secret = tmp_path / ".ssh"
     secret.mkdir()
     (secret / "id_rsa").write_text("x", encoding="utf-8")
     repo_internal = tmp_path / "repo" / ".git"
     repo_internal.mkdir(parents=True)
+    exempt = f"-Exempt -CatalogId 'c-any' -CatalogPath {ps_quote(catalog)}"
     body = (
         "$r = [ordered]@{ "
-        f"secret = (Invoke-SafeDelete -Path {ps_quote(secret)} -Exempt).Reason; "
-        f"git = (Invoke-SafeDelete -Path {ps_quote(repo_internal)} -Exempt).Status; "
-        "profile = (Invoke-SafeDelete -Path $env:USERPROFILE -Exempt).Reason; "
-        "system = (Invoke-SafeDelete -Path $env:SystemRoot -Exempt).Status }; "
+        f"secret = (Invoke-SafeDelete -Path {ps_quote(secret)} {exempt}).Reason; "
+        f"git = (Invoke-SafeDelete -Path {ps_quote(repo_internal)} {exempt}).Status; "
+        f"profile = (Invoke-SafeDelete -Path $env:USERPROFILE {exempt}).Reason; "
+        f"system = (Invoke-SafeDelete -Path $env:SystemRoot {exempt}).Status }}; "
         "ConvertTo-Json -InputObject $r -Compress"
     )
-    assert json_output(run_helper(body)) == {
+    assert json_output(run_helper(body, prelude, env)) == {
         "secret": "secret-shape",
         "git": "PROTECTED",
         "profile": "profile-root",
@@ -169,16 +240,18 @@ def test_safe_delete_refuses_deny_core_paths_even_when_exempt(tmp_path):
 
 
 def test_safe_delete_reports_unverifiable_state_as_doubt_not_absent(tmp_path):
+    prelude, env, catalog = isolated(tmp_path)
     body = (
         "$script:PathAttributeProvider = { param($p) throw [System.IO.IOException]::new('simulated') }; "
-        f"(Invoke-SafeDelete -Path {ps_quote(tmp_path / 'ghost')} -Exempt).Status"
+        f"(Invoke-SafeDelete -Path {ps_quote(tmp_path / 'ghost')} -Exempt -CatalogId 'c-any' -CatalogPath {ps_quote(catalog)}).Status"
     )
-    result = run_helper(body)
+    result = run_helper(body, prelude, env)
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == "unknown"
 
 
 def test_safe_delete_never_deletes_through_a_junction_inside_a_tree(tmp_path):
+    prelude, env, catalog = isolated(tmp_path)
     target = tmp_path / "outside"
     target.mkdir()
     (target / "keep.txt").write_text("keep", encoding="utf-8")
@@ -190,21 +263,37 @@ def test_safe_delete_never_deletes_through_a_junction_inside_a_tree(tmp_path):
     )
     if created.returncode != 0:
         pytest.skip("cannot create a junction here")
-    result = run_helper(f"(Invoke-SafeDelete -Path {ps_quote(tree)} -Exempt).Status")
+    exempt = f"-Exempt -CatalogId 'c-any' -CatalogPath {ps_quote(catalog)}"
+    refused = run_helper(
+        f"$r = Invoke-SafeDelete -Path {ps_quote(tree)} {exempt}; $r.Status + '|' + $r.Reason", prelude, env
+    )
+    assert refused.returncode == 0, refused.stdout + refused.stderr
+    assert refused.stdout.strip() == "REFUSED|links-not-unlinked"
+    assert (tree / "own.txt").exists()
+    assert (target / "keep.txt").read_text(encoding="utf-8") == "keep"
+    plan_file = tmp_path / "plan.json"
+    item = f"@{{ id = 'a'; path = {ps_quote(tree)}; action = 'delete'; recovery = 'regenerable'; rule = 'links-unlinked' }}"
+    body = (
+        f"$plan = New-TestPlan -Path {ps_quote(plan_file)} -Items @({item}); "
+        f"(Invoke-SafeDelete -Path {ps_quote(tree)} -Plan $plan -ItemId 'a').Status"
+    )
+    result = run_helper(body, prelude, env)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "removed"
+    assert not tree.exists()
     assert (target / "keep.txt").read_text(encoding="utf-8") == "keep"
 
 
-def test_remove_empty_folders_keeps_protected_and_non_empty_directories(tmp_path):
+def test_remove_empty_folders_only_lists_candidates_and_deletes_nothing(tmp_path):
     root = tmp_path / "sweep"
     (root / "a" / "b" / "c").mkdir(parents=True)
     (root / "keep" / "inner").mkdir(parents=True)
     (root / "keep" / "inner" / "f.txt").write_text("x", encoding="utf-8")
     (root / "repo" / ".git").mkdir(parents=True)
-    result = run_helper(f"Remove-EmptyFolders -Root {ps_quote(root)}")
+    result = run_helper(f"@(Remove-EmptyFolders -Root {ps_quote(root)} | ForEach-Object {{ $_.Path }}) -join '|'")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "removed under" in result.stdout
-    assert not (root / "a").exists()
+    assert result.stdout.strip() == str(root / "a" / "b" / "c")
+    assert (root / "a" / "b" / "c").exists()
     assert (root / "keep" / "inner" / "f.txt").exists()
     assert (root / "repo" / ".git").exists()
 

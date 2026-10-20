@@ -7,40 +7,48 @@ primitives in `scripts/cleanup_helpers.ps1`. This document is where that
 rationale lives instead; the cross-cutting rules in `references/machine.md`
 point back here.
 
-## 1. Why `FsSafe.DeleteTree` exists
+## 1. Why `FsSafe.Delete` exists
 
-`Remove-Item` and `cmd /c rd` are blocked by the agent harness on system and
-root paths even with the sandbox disabled, so a fallback delete path is
-required for exactly the paths where deletion matters most. `Remove-Item` also
-has a second, unrelated problem: it will follow a junction or symlink into its
-target, which turns what should be "unlink this reparse point" into "recurse
-into someone else's directory tree and delete its contents", a correct-looking
-cleanup command that causes real data loss the moment the tree contains a
-junction.
+`Remove-Item` has a problem that matters more than any permission error: it
+will follow a junction or symlink into its target, which turns what should be
+"unlink this reparse point" into "recurse into someone else's directory tree and
+delete its contents", a correct-looking cleanup command that causes real data
+loss the moment the tree contains a junction. A path check done before the
+delete does not help either, because the tree can change between the check and
+the delete.
 
-`FsSafe.DeleteTree` is a small recursive `System.IO` walk that:
-- Clears the read-only attribute before deleting a file, so a read-only leaf
-  never aborts the walk.
-- Detects a reparse point (`FileAttributes.ReparsePoint`) at any level and
-  deletes *that entry only*, non-recursively: it removes the link, never
-  descends into what it points to.
-- Is implemented via `Add-Type` (a compiled .NET type), so it is not
-  pattern-matched by the same harness hook that blocks `Remove-Item` on
-  protected paths.
+`FsSafe.Delete` (a compiled .NET type added with `Add-Type`) deletes by handle
+instead of by name:
+- It opens every entry without following reparse points, reads the final path
+  of the handle and compares it with the path that was approved. Any difference
+  aborts the walk (`tree-changed`) and nothing further is touched.
+- It marks a directory for deletion only after its children are gone, and checks
+  the final path of the directory handle again right before, so a directory that
+  was renamed or replaced during the walk is reported as `moved` instead of
+  deleted.
+- It deletes a reparse point as that entry only, never descending into what it
+  points to, and refuses a directory that is not empty when it was asked for an
+  empty-only delete.
+- It ignores the read-only attribute through the delete disposition instead of
+  clearing it first, so a read-only leaf never aborts the walk and no attribute
+  of anything that survives is changed.
 
-`Invoke-SafeDelete` tries `Remove-Item` first (cheap, handles the common case)
-and falls back to `[FsSafe]::DeleteTree` only if the path still exists
-afterward. Both run only after the plan check and the denial core (see sections
-5 and 6), and the references never call `Remove-Item` themselves.
+`Invoke-SafeDelete` removes a link as a link and every other tree with
+`[FsSafe]::Delete`; it never calls `Remove-Item`, and the references never call
+it either. It runs only after the plan check, the denial core, the program-owner
+check and the handle guard (see sections 5, 6 and 11). The reason for a compiled
+type is fail-fast, handle-based behavior with a small, testable surface, not a
+way around any other tool's checks: a harness hook that blocks a destructive
+command is a safeguard the skill respects, and a delete that it blocks is
+reported, not retried through another route.
 
 ## 2. Why `cmd /c rd` is never a fallback
 
 It was tried and dropped. `rd` (and `rmdir`) hang indefinitely on a
 protected or locked path instead of failing fast, and because the hang is
 inside a spawned `cmd.exe` process, the operation can't be cancelled cleanly,
-it orphans a `cmd` process that has to be killed separately. `Remove-Item`
-alone, or the `FsSafe` fallback above, are the only delete paths this project
-uses.
+it orphans a `cmd` process that has to be killed separately. The `FsSafe`
+walk above is the only tree delete this project uses.
 
 ## 3. Why `Get-PathLocker` walks the handle table
 
@@ -62,19 +70,22 @@ unattended:
   name of a handle to a pipe or a device can block indefinitely inside
   `NtQueryObject` itself; without the timeout, one bad handle would hang the
   whole scan.
-- The scan explicitly skips handles whose access mask is exactly
-  `0x0012019f`: that specific mask is known to deadlock `NtQueryObject` on
-  some handle types, so it's excluded up front rather than discovered by
-  hanging.
+- The scan explicitly skips handles whose access mask is one of a few
+  known values (`0x0012019f` and three close relatives): those masks are known
+  to deadlock `NtQueryObject` on some handle types, so they are excluded up
+  front rather than discovered by hanging. The price is that a writer opened
+  with one of those masks is invisible (see section 11).
 
-In practice the usual holders fall into a small set of categories, and all of
-them respawn on demand, so `Stop-Process` followed by a retry is safe: a git
-status-cache daemon (e.g. the one a Git shell-integration extension runs per
-repo), the shell itself (an open Explorer window or its folder-tree cache),
-an IDE's language-server file watcher, and the OS package manager's background
-service (which can inherit a working directory that pins a folder open). A
-process's *current directory* alone is enough to lock a folder against
-rename/delete, even with no file handle open inside it.
+In practice the usual holders fall into a small set of categories: a git
+status-cache daemon (for example the one a Git shell-integration extension runs
+per repository), the shell itself (an open Explorer window or its folder-tree
+cache), an IDE's language-server file watcher, and the OS package manager's
+background service (which can inherit a working directory that pins a folder
+open). A process's *current directory* alone is enough to lock a folder against
+rename or delete, even with no file handle open inside it. The skill reports the
+holder and asks the user to close it; it never ends a process on its own and
+never retries with a bypass, because a process the user did not name may hold
+unsaved work.
 
 ## 4. Why recovery is measured by free-space delta
 
@@ -107,13 +118,24 @@ else's tree.
 
 ## 6. Why deleting needs a plan, and why a failed read is doubt
 
-`Invoke-SafeDelete` requires a plan item (or `-Exempt` for regenerable caches).
-The plan is a hashed list with the size, last write and recovery class of every
-item, taken when the user approved it. If the list changed, or an item grew,
-shrank or was rewritten, the helper refuses: what the user saw is not what would
-be deleted. The `irrecoverable` class appears in the report but never runs in
-this version, because every executable action needs a regeneration that was
-proven or a recovery that was tested.
+`Invoke-SafeDelete` requires a plan item (or `-Exempt` with a verified catalog
+entry for regenerable caches). The plan is a hashed list with the size, last
+write and recovery class of every item, taken when the user approved it. If the
+list changed, or an item grew, shrank or was rewritten, the helper refuses: what
+the user saw is not what would be deleted. The plan also carries the hashes of the
+code, the config and the catalog, so a plan built by one version of the rules is
+not executed by another, and an optional hash of the frozen candidate list that
+the final stage requires.
+
+A valid hash proves integrity, not consent: anyone who can write the file can
+build a plan whose hash is correct. Consent is the `decision` field of each item,
+filled from the owner's answer, and execution refuses any item that is not
+`approved` or whose evidence is not `ok`. Actions with no path to re-measure
+(Docker, git refs, registry keys) carry an `approved_identity` instead (an object
+id, an image id, a volume name, a cutoff time or a key path), checked by shape, so
+the thing that was approved is the thing that runs. The `irrecoverable` class
+appears in the report but never runs in this version, because every executable
+action needs a regeneration that was proven or a recovery that was tested.
 
 "Absent" and "access denied" are different outcomes. A collector that treats an
 error as an empty result turns every permission problem into "nothing there",
@@ -153,8 +175,140 @@ flow that bypasses git's own check (`-D`) now sit in the same file. The
 mitigation is a section of its own in `references/projects.md` with three locks:
 the branch must be proven merged by one of the stated rules, a `git bundle` of
 every ref must be created and verified before any deletion, and the user confirms
-the exact list. The helper then deletes the ref with `git update-ref -d` bound to
-the approved object id, so a branch that moved after approval is not deleted. The
-exception is written in one sentence repeated in `SKILL.md`, `SETUP.md` and
-`README.md`, and a test fails if the three copies differ or if `-D` appears
-anywhere else.
+the exact list. The helper never types `-D`: it deletes the ref with
+`git update-ref -d` bound to the approved object id, so a branch that moved after
+approval is not deleted, and a remote branch goes with a push whose lease names
+the same id. The forced command stays a manual action of the user. The exception
+is written in one sentence repeated in `SKILL.md`, `SETUP.md` and `README.md`, and
+a test fails if the three copies differ or if the typed forced command appears in
+any other Markdown file. The classifier still prints a `delete_flag` field with
+`-d` or `-D`; it only says which typed command would be equivalent and is never
+an instruction (see section 14).
+
+## 10. Why the execution log writes the attempt first
+
+A log written after the action cannot tell "not started" from "started and
+crashed": both leave no line. The helpers therefore append an `attempt` line,
+flushed to disk, before they act, and a `result` line after. An attempt without a
+result stops its lot until someone checks the real state of the path and settles
+it with a `reconciled` line. If the attempt line cannot be written the item is
+refused before anything is touched, which is why the log is required by default.
+
+## 11. Why the handle guard is an early refusal, not a proof
+
+Before deleting, the helper walks the system handle table (section 3) and refuses
+a path that a process holds. Three limits are accepted on purpose. Handles with
+the access masks that can hang a name query are skipped, so a writer that uses one
+is invisible. A scan that runs out of its time budget or meets too many stuck
+queries answers "unknown", which refuses the item instead of guessing. And network
+paths are not inspected at all. The operating system is the backstop: it still
+refuses to delete a file that another process holds open without delete sharing.
+The guard exists to refuse early with a clear reason, not to certify that nothing
+uses a path.
+
+## 12. Why least privilege and an optional hook instead of a blanket allow
+
+A skill that pre-authorizes `Bash` and `PowerShell` turns every prompt injection
+in a file name or a log line into a command that runs without asking, so the
+frontmatter lists only `Read`, `Write` and `AskUserQuestion`. The same reasoning
+keeps the simulation in a normal session and confines elevation to the few steps
+that need it, one batch at a time: an elevated session that stays open is the
+widest blast radius the skill could have. A `PreToolUse` hook that rejects the
+forbidden commands is documented but not shipped, because a hook only sees command
+text and each machine's setup differs; it is a second line of defence behind the
+helper's own checks. `Write` stays in the list because the agent must save the
+report inputs and the plan files, but the code cannot tell a write to the work
+folder from a write to `config/maintenance.json` or to a plan after its hash was
+shown, so the limit is a rule in `SKILL.md` and `SETUP.md` (section 10), not a
+mechanism.
+
+## 13. Why `allow_unc` is code, not config
+
+Network paths are refused by default because the handle guard, the junction
+checks and the cloud-sync rules were designed for local volumes. The list of share
+roots that are allowed lives in `scripts/denycore.json` next to the other denial
+data, so it is hashed with the code into every plan and cannot be widened by a
+config edit after a plan was approved.
+
+## 14. Known limitations and residual risks
+
+Each item below is a limit that the code does not close in this version, with
+the reason and what keeps the risk bounded. None of them is hidden behind a
+claim elsewhere in the documentation.
+
+- **Approval has no signature.** `plan_sha256` proves that a plan was not edited,
+  and `-ExpectedPlanSha256` makes the helper refuse any other plan, but the token
+  is a plain string that the coordinator holds: there is no HMAC or key outside
+  the agent's reach, so a session that can write the work folder could build a
+  plan with `approved` items and hash it. Closing this needs a secret or a
+  prompt that the agent cannot answer for the owner. What bounds it: the harness
+  asks the user for each command, the owner confirms the hash that is shown, and
+  every execution is logged.
+- **The handle guard is blind to some writers.** Handles with the access masks
+  that can hang a name query are skipped, network paths are not inspected, and a
+  scan that runs out of budget refuses the item. The operating system still
+  refuses to delete a file held open without delete sharing (sections 3 and 11).
+- **Process detection without a working directory.** On Windows the process list
+  carries command lines but not working directories, so the live-session guard of
+  `git_predicates.py` is always partial there and the user must confirm, for each
+  repository, that no other session is open (`--confirmed-closed`, recorded in
+  the manifest). A wrong confirmation cannot be detected by the code.
+- **Plan validation is memoized.** A validated plan is cached in the session by
+  the digest of its file (or by a serialization of the object), up to eight
+  entries, so reading the same bytes again does not rehash them. Any edit changes
+  the key, and the provenance hashes are recomputed on every call; what remains
+  is that the cache is process-wide state that only a new session clears, and
+  that the key of an in-memory plan serializes to a depth of 10, which a plan
+  does not reach.
+- **The builder prune uses a relative duration.** The engine accepts only
+  `until=<duration>`, so the executor derives it from the approved absolute
+  cutoff plus a 60 second margin at run time. The set that is pruned can still
+  differ from the set listed at approval time, because cache records change; the
+  log keeps the sizes before and after.
+- **`-Exempt` trusts the entry it is given.** The PowerShell helper reads only
+  `config.catalog_path`, checks the one entry named by `-CatalogId` and does not
+  see a `neverTouch` entry that overlaps the path or the local catalog; that
+  rule is enforced by `match_entries` in `scripts/catalog.py`. The documented
+  rule is to pass `-Exempt` only for a path that `match_entries` returned as
+  `candidate`.
+- **No collector ships.** The candidate, excluded and measurement files are
+  written by the coordinator from the commands in the references. `report.py`
+  downgrades invalid input to the safe value but cannot check that the files
+  describe the machine. The `code` hash in its header covers the whole `scripts`
+  folder and is not the plan's `code_sha256`.
+- **The frozen list hash is the caller's.** No helper computes it, and
+  `-CurrentFrozenListSha256` is compared only when it is passed. The final stage
+  requires the plan to carry a hash but cannot know how the caller built it.
+- **Resume rules are strict by design.** A `failed` or `unknown` result stops its
+  plan and lot for good, `Resolve-ExecutionLogAttempt` closes only open
+  attempts, and `ExecutionJournal` in `git_predicates.py` stops on a failure in
+  any lot of its log. A retry needs a rebuilt plan, a new token and a new lot, and
+  branch deletion needs a run log of its own.
+- **`Restore-Quarantine` writes nothing to the execution log** and removes the
+  quarantine copy after a verified restore; its receipt is the only record.
+- **`git-branch-delete` has no executor.** The id exists so that a typed
+  `git branch -d` can be recorded in a plan; no helper runs it. The classifier
+  still prints `delete_flag` as `-d` or `-D` in its output, which only names the
+  equivalent typed command; renaming the field needs a code change.
+- **`Remove-EmptyFolders` only lists.** Each folder needs its own
+  `empty-dir-delete` item, and a plan holds at most 50000 items.
+- **System tiering is not a plan action.** `powercfg`, the pagefile and the crash
+  dump setting are system configuration changes confirmed one by one, outside the
+  closed list of destructive actions, and handed to the user as a command when the
+  session is not elevated.
+- **Configured commands are a documentation rule.** `secrets_check_command` and
+  `version_command` run only after the user confirms them, as one executable with
+  an argument list; the code does not parse them.
+- **The Docker volume probe starts a container.** It runs only in the `docker`
+  scope, never in `report`, from an image that is already local, with no network
+  and a read-only mount, and the container is removed with `--rm`.
+- **`lastVerified` records a review pass.** Every tracked catalog entry carries the
+  date of the review that produced this version, not a re-check on each
+  machine; repeat the evidence on a real machine before trusting an entry.
+- **The Ubuntu leg of the CI matrix has not been exercised in this review.** The
+  Windows-only code (the handle walk, `FsSafe`, quarantine, the executors) is
+  covered only where a Windows runner exists, and the PowerShell tests skip when
+  `pwsh` is missing.
+- **Dehydration, compression, junctions, relocation and Known Folder moves** are
+  not actions of this skill. It lists candidates and prints the steps; the user
+  runs them.

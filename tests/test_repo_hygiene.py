@@ -157,6 +157,24 @@ def test_no_portuguese_prose_in_docs():
     assert not hits, f"Portuguese prose found in: {hits}"
 
 
+def test_no_em_dashes_in_any_markdown_file():
+    hits = [path for path in iter_repo_files() if path.suffix == ".md" and "—" in (read_text(path) or "")]
+    assert not hits, f"em dashes found in: {hits}"
+
+
+def test_documentation_names_no_machine_specific_drive_or_user_path():
+    pattern = re.compile(r"\b[E-WY-Z]:[\\/](?!<)|[A-Za-z]:[\\/]Users[\\/](?!<)")
+    hits = []
+    for name in ("SKILL.md", "SETUP.md", "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "docs/design-notes.md"):
+        text = read_text(ROOT / name) or ""
+        if pattern.search(text):
+            hits.append(name)
+    for path in sorted((ROOT / "references").glob("*.md")):
+        if pattern.search(read_text(path) or ""):
+            hits.append(f"references/{path.name}")
+    assert not hits, f"machine-specific paths in: {hits}"
+
+
 def test_the_hygiene_scan_covers_the_new_references_and_data_files():
     scanned = {path.relative_to(ROOT).as_posix() for path in iter_repo_files()}
     for name in REQUIRED_SCANNED:

@@ -31,23 +31,30 @@ example; nothing is pre-filled with a real path.
 
 | Key | Read by | When unset |
 |---|---|---|
-| `drives` | Phase 4 root-junk sweep, `Measure-Recovery` | The root-junk sweep is skipped; `Measure-Recovery` (read-only) measures every fixed volume. |
+| `drives` | Phase 4 root-junk sweep, `Measure-Recovery` | The root-junk sweep is skipped; `Measure-Recovery` measures every fixed volume before and after the scriptblock it is given, which may be destructive. |
 | `spillover_drive` | Phase 4 pagefile relocation, Phase 5 cache relocation, `organize` | Admin tiering / cache relocation to spillover is skipped entirely. |
-| `cold_storage_root` | Phase 5 cache relocation, Phase 9 `cold-storage`, `organize`, branch bundles and worktree archives | Not in the example file: set it only in your local `config/maintenance.json`. When unset, `cold-storage` aborts with a clear message, the Phase 5 half that targets cold storage is skipped and no bundle or archive is written, so the deletions that need one are refused. |
+| `cold_storage_root` | Phase 9 `cold-storage`, `organize`, branch bundles, worktree archives and the execution log | Not in the example file: set it only in your local `config/maintenance.json`. When unset, `cold-storage` aborts with a clear message and no bundle, archive or log is written, so the deletions that need one are refused. |
 | `scratch_root` | Phase 4 scratch sweep | The scratch-root cleanup step is skipped entirely. |
 | `scratch_max_age_days` | Phase 4 scratch sweep | Defaults to `30`. |
 | `repos` | Phase 1, Phase 3.1 | Falls through to `data/repos.json`, then dynamic discovery under `repos_root_env`; if all three are empty, `projects: not configured`. |
 | `repos_root_env` | Phase 1, Phase 3.1 | Defaults to the literal name `SKILLS_REPOS_ROOT`. |
-| `repos_clean_excludes` | `projects` step 4 (`git clean -nd` / `-fd` exclusions) | No extra excludes beyond the built-in list. |
+| `repos_clean_excludes` | `projects` step 4 (exclusions of the untracked-file listing) | No extra excludes beyond the built-in list. |
 | `target_branch` | `projects` sync target | `null` uses each repo's remote default branch (`origin/HEAD`). A literal name or a glob such as `release-*` (newest matching remote branch) also works. |
 | `protected_branches` | `projects` merged-branch deletion | Defaults to `main`, `master`; these are never deleted even when merged. |
 | `worktree_roots` | `worktrees` scope, `projects` step 9 | Only `.claude/worktrees/*` inside each repository is searched for orphan worktree folders. Each entry is an extra folder whose children are checked the same way. |
 | `live_session_guard` | `projects`, `branches`, `worktrees` | Defaults to `{"window_seconds": 900}`. The guard blocks switches, pulls and deletions while a process or a recent write shows a live session; `window_seconds` is passed as `--window-seconds`. The guard itself cannot be turned off. |
 | `docker_keep_images` | `docker` scope, image step | Empty: nothing is kept beyond the images that compose projects and containers reference. Each entry is an image reference (`name:tag` or digest) that is never offered for removal. |
+| `registry_delete_allow` | `Invoke-PlannedRegistryDelete` | `null` (or absent): only one-level keys directly under `HKCU\Software\<vendor>` and `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall` are allowed. An array replaces that default; each entry is an exact key or a parent ending in `\*` (one level below it). An empty array allows nothing. Keys under `HKLM\SYSTEM`, services, drivers, runtimes, `ProfileList` and hive roots stay refused whatever the list says. |
 | `stale_owner_days` | `appdata`, `report` | Defaults to `30`. An installed owner whose sentinel file was not written for this many days appears in the "installed owner, idle" band. Informational only: it never makes a folder a candidate. |
-| `catalog_path` | `app-residue`, `report` | Defaults to `config/catalog.json`, the tracked catalog of generic cache and log locations. |
-| `catalog_local_path` | `app-residue`, `report` | Defaults to `config/catalog.local.json`, the gitignored catalog for this machine; a missing file means no local entries. |
+| `catalog_path` | `app-residue`, `report`, `-Exempt` deletes, plan hashes | Defaults to `config/catalog.json`, the tracked catalog of generic cache and log locations. A relative value resolves against the skill folder. `-Exempt` reads only this catalog and `-CatalogPath`, when given, must be the same file (`catalog-path-mismatch`); the plan records the catalog's hash. |
+| `catalog_local_path` | `app-residue`, `report` (`scripts/catalog.py` only) | Defaults to `config/catalog.local.json`, the gitignored catalog for this machine; a missing file means no local entries. No `.ps1` reads it, so a local entry nominates a folder but never enables `-Exempt`. |
 | `defrag_threshold_percent` | `optimize` scope | Defaults to `10`. A hard disk is defragmented only when the analysis shows more fragmentation than this. |
+| `require_execution_log` | `Invoke-SafeDelete`, `Move-ToQuarantine`, `Remove-Quarantine` | Defaults to `true`, also when the config is missing or unreadable. A delete or move without `-ExecutionLog` is refused as `log-required`. Only a literal `false` turns it off, which is meant for tests and throwaway runs; the `Invoke-Planned*` executors always require a log. |
+| `in_use_guard` | `Invoke-SafeDelete`, `Move-ToQuarantine` | Defaults to `true`. Before a delete or a move, the helper scans the open handles of the system; a path held by a process is refused as `in-use`, and a scan that did not finish is refused as `in-use-unknown`. Only a literal `false` turns it off. |
+| `in_use_max_pending` | `in_use_guard` | Defaults to `64`. The scan gives up (`in-use-unknown`) when this many handle-name queries are stuck at once. A value that is not a positive number is ignored. |
+| `in_use_budget_seconds` | `in_use_guard` | Defaults to `60`. Time budget of one handle scan; past it the answer is `in-use-unknown`. |
+| `in_use_cache_seconds` | `in_use_guard` | Defaults to `60`. A finished handle scan is reused for this long, so a batch of items does not rescan for each one. |
+| `in_use_probe_max_files` | `in_use_guard` | Defaults to `200`. After the handle scan, the guard opens up to this many files of the item with exclusive sharing (the most recently written first); a sharing violation means a process holds the file and the item is refused as `in-use`. When the item has more files than this limit, or a file cannot be probed, the answer is `in-use-unknown`. A value that is not a positive number is ignored. |
 | `protected_paths` | `Test-ProtectedPath` (all destructive scopes) | No literal-path protections beyond the denial core and the technical baseline. |
 | `protected_patterns` | `Test-ProtectedPath` (all destructive scopes) | No regex protections beyond the denial core and the technical baseline. |
 | `root_junk_names` | Phase 4 root-junk sweep | Defaults to the example list (`$Windows.~WS`, `OneDriveTemp`, etc.). |
@@ -59,8 +66,8 @@ example; nothing is pre-filled with a real path.
 | `skill_cache_paths` | Phase 2.7 | No extra skill-specific cache paths swept. |
 | `game_library_roots` | Phase 7 | `games: not configured, see SETUP.md`, scope skipped. |
 | `cloud_sync_roots` | Phase 8 | Falls back to `$env:OneDrive` / `$env:OneDriveConsumer` when present. |
-| `secrets_check_command` | Phase 3.2 | The command health check is skipped; 3.2 still reports plaintext `credentials.env*` residue. The command must print secret names only, never values (for example a vault CLI's `list` subcommand). |
-| `tools` | Phase 13.2 | The configured-tool version-check loop is skipped entirely. |
+| `secrets_check_command` | Phase 3.2 | The command health check is skipped; 3.2 still reports plaintext `credentials.env*` residue. The command must print secret names only, never values (for example a vault CLI's `list` subcommand). It is shown to you and runs only after you confirm it; it never runs in `report`. |
+| `tools` | Phase 13.2 | The configured-tool version-check loop is skipped entirely. Each `version_command` is shown to you and runs only after you confirm it. |
 
 ## 3. How to protect your own paths
 
@@ -88,6 +95,14 @@ always-on background service writes to continuously.
 }
 ```
 
+Network paths are refused by default (`unc-not-allowed`). `allow_unc` is not a
+`maintenance.json` key: it is a list in `scripts/denycore.json`, empty as
+shipped, whose entries are share roots of the form `\\server\share`. It is part
+of the code the plan hashes, so editing it invalidates every earlier plan, and
+it is meant for a share you own and want swept on purpose. The handle guard
+cannot inspect a network path, so a deletion there is refused as `in-use-unknown`
+unless `in_use_guard` is `false`.
+
 ## 4. External dependencies
 
 - **Windows PowerShell / pwsh**: all native scopes (Phases 4 to 11, plus `docker` and `optimize`) run PowerShell.
@@ -100,16 +115,17 @@ always-on background service writes to continuously.
 
 | Script | Runtime | Purpose |
 |---|---|---|
-| `scripts/cleanup_helpers.ps1` | PowerShell | Entry point: safe-delete primitives, free-space delta report, root-junk sweep, empty-folder sweep, config loading. Dot-sources the five PowerShell modules below. Dot-source it, then call its functions. |
-| `scripts/denycore.ps1` + `scripts/denycore.json` | PowerShell | The denial core (`Test-DenyPath`) and the tri-state path check (`Get-PathState`). The JSON lists what is never touched and the secret-shaped names. |
-| `scripts/plan.ps1` | PowerShell | Hashed cleanup plans (`New-CleanupPlan`, `Test-CleanupPlan`, `Assert-PlanItemUnchanged`) that the delete helper checks. |
-| `scripts/execution_log.ps1` | PowerShell | Per-item execution log (`New-ExecutionLog`, `Add-ExecutionLogEntry`, `Test-BatchShouldStop`, `Test-ExecutionLogComplete`); the delete and quarantine helpers take an optional `-ExecutionLog`. See `references/execution-log.md`. |
-| `scripts/measure.ps1` | PowerShell | Allocated size, free-space samples and the contamination check. Read-only. |
-| `scripts/quarantine.ps1` | PowerShell | Cross-volume move with an inventory, a JSONL receipt and `Restore-Quarantine`. |
-| `scripts/git_predicates.py` | `$SKILLS_PYTHON` | Branch classification, bundle-first deletion, orphan worktrees, unpublished commits and the live-session guard. Every command is a dry run until `--apply`. |
-| `scripts/owner.py` | `$SKILLS_PYTHON` | The pure residue classifier (`classify_residue`) fed with collected facts. Touches no disk. |
-| `scripts/catalog.py` | `$SKILLS_PYTHON` | Loads, validates and matches the cache and log catalog. |
-| `scripts/report.py` | `$SKILLS_PYTHON` | Renders and diffs the `report` output; writes only inside its output directory. |
+| `scripts/cleanup_helpers.ps1` | PowerShell | Safe-delete primitives (denial core, plan check, program-owner check, handle guard), free-space delta report, root-junk sweep, empty-folder candidates, config loading. Dot-sources `denycore.ps1`, `plan.ps1`, `measure.ps1`, `execution_log.ps1` and `quarantine.ps1`, but not `executors.ps1`: to use the executors, dot-source `scripts/executors.ps1`, which loads all of them. |
+| `scripts/denycore.ps1` + `scripts/denycore.json` | PowerShell | The denial core (`Test-DenyPath`) and the tri-state path check (`Get-PathState`). The JSON lists what is never touched, the secret-shaped names and `allow_unc`. |
+| `scripts/plan.ps1` | PowerShell | Hashed cleanup plans, schema 2 (`New-CleanupPlan`, `Test-CleanupPlan`, `Test-PlanItemExecutable`, `Assert-PlanItemUnchanged`) that the delete and move helpers check. See section 11. |
+| `scripts/execution_log.ps1` | PowerShell | Per-item, write-ahead execution log (`New-ExecutionLog`, `Add-ExecutionLogEntry`, `Test-BatchShouldStop`, `Test-ExecutionLogComplete`, `Resolve-ExecutionLogAttempt`); the delete and quarantine helpers take `-ExecutionLog` and `-Lot`, and refuse to run without a log unless `require_execution_log` is `false`. See `references/execution-log.md`. |
+| `scripts/executors.ps1` | PowerShell | Plan-gated executors for the actions that have no path (`docker-rmi`, `docker-volume-rm`, `docker-builder-prune`, `registry-delete`, `task-delete`); see section 11. |
+| `scripts/measure.ps1` | PowerShell | Allocated size, free-space samples and the contamination check. It only reads. |
+| `scripts/quarantine.ps1` | PowerShell | Cross-volume move of an approved `move` plan item, with the denial core, owner and handle guards, an inventory, a JSONL receipt, `Restore-Quarantine` and `Remove-Quarantine`. |
+| `scripts/git_predicates.py` | `$SKILLS_PYTHON` | Branch classification (`classify`), plan-gated bundle-first deletion (`delete`: local refs with an OID-pinned `git update-ref -d`, remote branches with a lease-pinned push), orphan worktrees, unpublished commits and the live-session guard. `delete` needs `--plan`, `--expected-plan-sha256`, `--execution-log` and `--cold-storage-root`; every command is a dry run until `--apply`, and a dry run still fetches and may clone into a throwaway folder (section 10). |
+| `scripts/owner.py` | `$SKILLS_PYTHON` | The pure residue classifier (`classify_residue`) fed with collected facts, from a JSON file argument or standard input. Touches no disk. |
+| `scripts/catalog.py` | `$SKILLS_PYTHON` | A library, with no command line: `load_catalog`, `validate_catalog` and `match_entries` load, validate and match the cache and log catalog. |
+| `scripts/report.py` | `$SKILLS_PYTHON` | Renders and diffs the `report` output from three JSON files (section 12); writes only inside its output directory. |
 | `scripts/dedup_sha256.py` | `$SKILLS_PYTHON` | Hash a set of files, group byte-identical duplicates, emit a keep/delete plan as JSON. Never deletes. |
 
 ## 6. Hard safety rules (baked into every scope)
@@ -138,14 +154,23 @@ always-on background service writes to continuously.
    `config.protected_paths` and `config.protected_patterns` add protections on
    top of it and of the technical baseline; an unconfigured install keeps the
    whole denial core and no destructive scope guesses its way around it.
-7. **Registry/BCD**: detection is report-only. A key is removed only under the
-   R rule, one key at a time, after its own `reg export` (`bcdedit /export` for
-   BCD). Never system, driver or runtime keys; never ask for elevation or take
+7. **Registry/BCD**: detection is report-only, and BCD entries and orphan
+   profile keys stay report-only. A key is removed only under the R rule, one
+   key at a time, by `Invoke-PlannedRegistryDelete` after its own `reg export`.
+   Never system, driver or runtime keys; never ask for elevation or take
    ownership to get past an access error.
 8. **Git is never destructive by default**: no `git clean`, no `git gc`, no
    `git reflog expire`, no `git remote prune`, no worktree changes; only
-   branches proven merged are deleted, after a verified bundle and the R rule.
-   There is one exception, in these exact words (the same in `SKILL.md` and `README.md`):
+   branches proven merged are deleted, from an approved plan, after a verified
+   bundle and the R rule. The commands that run, only inside `git_predicates.py
+   delete`, are `git update-ref -d refs/heads/<name> <oid>` (pinned to the
+   approved OID, so a branch that moved is not deleted, for every proof rule
+   including the plain merged case) and, for a remote branch, `git push <remote>
+   --delete refs/heads/<name> --force-with-lease=refs/heads/<name>:<oid>`. A
+   typed `git branch -d` is a manual action of the user, without a pin, that no
+   helper runs. The skill and its helper never type the forced form; it is a
+   manual action of the user. There is one exception, in these exact words (the
+   same in `SKILL.md` and `README.md`):
 
    git branch -D is allowed only in the squash-merge section of projects.md, after a verified git bundle, rules 1 to 3 and the R rule.
 
@@ -153,6 +178,20 @@ always-on background service writes to continuously.
    a directory symlink or junction, never a recursive delete.
 10. **No scope runs without being named**: a bare `/maintenance` lists the
     scopes and asks.
+11. **A closed list of actions.** The only destructive actions are the ones
+    `SKILL.md` lists, one plan action id each: `delete`, `move`,
+    `empty-dir-delete`, `git-branch-delete`, `git-update-ref-delete`,
+    `git-push-delete`, `docker-rmi`, `docker-volume-rm`, `docker-builder-prune`,
+    `registry-delete` and `task-delete`. A folder is removed as empty only through an
+    `empty-dir-delete` item; the folder sweep (`Remove-EmptyFolders`) only lists
+    candidates. `git-branch-delete` is the one id no helper executes: it records
+    a typed `git branch -d` that only the user runs. A test checks that this
+    list, the plan code, `SKILL.md` and the executors agree.
+12. **The plan signs integrity, not approval.** See section 11.
+13. **Dehydration, compression, junctions and relocation are the user's.** The
+    skill lists the candidates and prints the exact steps; it never runs
+    `attrib`, `robocopy`, `mklink`, `Move-Item` or an environment-variable
+    change for the user.
 
 ## 7. Installing for several agents
 
@@ -174,3 +213,348 @@ There is no scheduler. Run `report` monthly (a dry run that changes nothing) and
 `all` quarterly, naming the scopes you want when you need more than the default
 set. `docker` and `optimize` are never part of `all`: name them when you want
 them.
+
+## 10. Least privilege, the simulation and an optional hook
+
+**No blanket tool pre-approval.** The skill's `allowed-tools` lists only `Read`,
+`Write` and `AskUserQuestion`. It does not pre-authorize `Bash` or `PowerShell`,
+so Claude Code asks before each command. If the prompts get tiresome, add narrow
+rules for the exact commands you trust in your own settings, never a bare
+`PowerShell` or `Bash` rule.
+
+**Elevate only what is needed.** Run `report`, every listing and every
+non-privileged scope in a normal, non-elevated session. Elevation is for the
+steps that cannot work without it (`system`, `registry`, `optimize`, parts of
+`games`), and the skill never asks for it: a session the user already elevated
+runs only one batch, then the user closes it, or the step is handed over as a
+command or left `not covered`. Never run a whole round elevated, and never take
+ownership to get past an access error; an access-denied item is reported and
+left alone.
+
+**The simulation (`report`) is not strictly write-free.** Exactly these side
+effects are accepted: `git fetch` with no prune (it writes remote-tracking refs,
+objects and `FETCH_HEAD` inside the repository's `.git`), a throwaway bare clone
+used by the squash-merge probe (outside every target repository and linked
+worktree and outside every cloud-sync root, removed afterwards; pin another
+folder with `--scratch-clone-root`), and the files written to the report folder:
+the three input files of section 12, the metadata snapshot CSV and the output of
+`scripts/report.py`. The report folder lies outside every target, every git work
+tree and every sync root. `report` does not run `secrets_check_command` or a
+`version_command`, and it does not start a container (a Docker volume's content
+is `unknown` there). It never creates a bundle, a manifest, a backup folder, a
+plan, an execution log or a ref change. Free space of each configured drive is
+measured before and after the run, and a change that does not match what the
+simulation says it did is flagged as contamination, not as recovery. The full
+protocol is in `references/discovery.md`.
+
+**`Write` is scoped by convention.** `allowed-tools` lists `Write` so the agent
+can save the report inputs and the plan files in the work folder. It is not a
+license to edit `config/maintenance.json` (a key such as `require_execution_log`
+or `in_use_guard` would weaken the helpers) or to rewrite a plan file after its
+hash was shown: the code cannot tell those writes apart, so either one needs the
+owner's confirmation first.
+
+**Limit of the handle guard.** Before a delete, `in_use_guard` walks the open
+handles of the system and refuses a path that a process holds. It cannot see
+everything: handles opened with a few specific access masks are skipped on
+purpose (querying their name can hang), so a writer that uses one of those masks
+stays invisible, and a scan that runs out of budget or hits the pending limit
+answers `in-use-unknown` and the item is refused. A second probe covers that gap
+for files: it opens a bounded, deterministic sample of the item (see
+`in_use_probe_max_files`) with exclusive sharing, so a file held by another
+process is refused as `in-use` whatever access mask the holder used. The probe
+is a sample: an item with more files than the limit is refused as
+`in-use-unknown` unless the limit is raised. The backstop is the operating
+system: it still refuses to delete a file that another process holds open
+without delete sharing. Treat the guard as an early, clear refusal, not as proof
+that nothing uses a path.
+
+**An optional `PreToolUse` hook.** The skill does not ship or install one. If
+you want a second line of defence outside the skill, you can write a small hook
+script of your own and register it in your own settings:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [{ "type": "command", "command": "<absolute-path-to-your-hook-script>" }]
+      }
+    ]
+  }
+}
+```
+
+The script reads the event JSON from standard input, takes `tool_input.command`,
+and, when the text matches the forbidden list below, writes the reason to
+standard error and exits with code 2, which blocks the call. The forbidden list
+is the one in `SKILL.md`: `git clean`, `git gc`, `git reflog expire`,
+`git remote prune`, `git stash clear`, `git push --force` (not
+`--force-with-lease`), `git worktree remove`, `git worktree prune`, `takeown`,
+`icacls`, `cipher`, `docker system prune`, `docker image prune`,
+`docker volume prune`, `wsl --unregister`, `wsl --shutdown`, `rm -rf`,
+`find -delete` and any `Remove-Item` (the helpers delete through compiled .NET
+code, not through that cmdlet). A hook only sees the command text, not what a
+script does inside, so it complements the helper's own checks and never
+replaces them.
+
+## 11. Plans, approval and the execution log
+
+A plan (schema 2, a JSON file written by `New-CleanupPlan`) is the list the
+owner approved, hashed so that the helpers can tell it changed.
+
+| Field | Meaning |
+|---|---|
+| `version` | Always `2`; any other value is refused (`version-unsupported`). |
+| `created_utc` | UTC time the plan was built. |
+| `hashes` | Required `code_sha256`, `config_sha256` and `catalog_sha256`: the code the helpers run (the PowerShell modules and `denycore.json`), `config/maintenance.json` and the catalog, each with line ends normalized. Execution recomputes them and refuses on a mismatch (`code-changed`, `config-changed`, `catalog-changed`). |
+| `frozen_list_sha256` | Hash of the frozen candidate list the owner answered, supplied by the caller. At the final stage the helpers run with `-RequireFrozenList` (a plan without it is refused as `frozen-list-missing`) and with the current value, so a list that changed after the answers is refused (`frozen-list-changed`). |
+| `items` | At most 50000 items; an unknown field is refused. |
+| `plan_sha256` | Hash of everything above; any edit breaks it (`plan-hash-mismatch`). |
+
+Each item has `id`, `path` (a label such as the image reference for a Docker
+item), `kind`, `action` (one of the ids in rule 11 of section 6), `bytes`,
+`mtime_utc`, `recovery` (`regenerable`, `recoverable`, `quarantine` or
+`irrecoverable`; the last never executes), `catalog_id`, `rule` (free text; the
+tokens `secrets-accepted`, `links-unlinked` and `artifact-of:<catalog id>` are
+read, and `Invoke-SafeDelete` still refuses a tree with secret-shaped
+descendants whatever the token says), `backup`, `destination` (a move only,
+never under a cloud-sync root), the descendant counters (`links_inside`,
+`secret_shaped`, `protected_count`, `unverifiable`) and the fields below. The
+set of item fields is closed: an unknown field aborts the build.
+
+| Field | Meaning |
+|---|---|
+| `decision` | `approved`, `rejected` or `pending` (the default). Only `approved` executes. |
+| `decided_by`, `decided_utc` | Required for `approved`: who decided and when (UTC). |
+| `evidence_state` | `ok` or `unknown`. The plan builder refuses an item whose evidence is not `ok`. |
+| `approved_identity` | Required for every action that has no path to re-measure, and checked by shape: a 40-character object id for `git-branch-delete`, `git-update-ref-delete` and `git-push-delete`; the full image id (`sha256:` plus 64 hex) for `docker-rmi`; `<volume name>\|<UTC creation time>` for `docker-volume-rm` (a bare name is refused as `identity-not-pinned`); a UTC cutoff time for `docker-builder-prune`; `<full key path>\|<SHA-256 of its export>` for `registry-delete`; the SHA-256 of the task XML for `task-delete`. The `path` of those items is a label that the executor compares: the ref for the git actions, the key for `registry-delete` and `\Folder\TaskName` for `task-delete`. |
+
+For `delete`, `move` and `empty-dir-delete` the builder measures the path itself
+(kind, size, last write, descendants), and execution measures it again and
+refuses on any change; `empty-dir-delete` also refuses a folder that is no
+longer empty.
+
+**The plan signs integrity, not the owner's approval.** A valid hash means the
+file was not edited after it was built. Approval is the `decision` field, which
+is filled from the owner's answers (AskUserQuestion in Claude Code, a chat
+answer elsewhere) and never from the agent's recommendation.
+
+**The execution log** (`references/execution-log.md`) is required by default.
+Every batch writes an `attempt` line before the action and a `result` line
+after it, so a crash leaves an open attempt that stops the lot until someone
+settles it with `Resolve-ExecutionLogAttempt`.
+
+### Executors by action
+
+Every action has one function that runs it. The path actions refuse an item
+whose path, size, last write or descendants changed since the plan was built;
+the other actions compare the approved identity with the live state. All of them
+write an `attempt` line before the action and a `result` line after it.
+
+| Plan action | Function | Approved identity | What it checks | Log action and what it records |
+|---|---|---|---|---|
+| `delete`, `empty-dir-delete` | `Invoke-SafeDelete -Path -Plan -ItemId -ExecutionLog -Lot` | the path itself | denial core, owner check, handle guard, provenance hashes, the item as built; `empty-dir-delete` also that the folder is still empty | `delete`: path, bytes, backup, reason |
+| `move` | `Move-ToQuarantine -Path -QuarantineRoot -PlanItem -Plan` (one item) or `Invoke-QuarantineBatch -Plan -QuarantineRoot` (all `move` items, stops at the first failure) | the path, the `destination` equal to `-QuarantineRoot` | the same guards as the delete, another volume, free space, copy verified by inventory hashes | `quarantine`: path, bytes, receipt path as backup |
+| `move` (expired copy) | `Remove-Quarantine -ReceiptPath -ValidationDone -Plan -ExpectedPlanSha256 -ExecutionLog` | the receipt | class `operational` and its days elapsed, the plan whose hash the receipt holds, the item still `approved` | `delete`: the quarantine copy |
+| `git-update-ref-delete`, `git-push-delete` | `git_predicates.py delete` (section 12.7) | the tip object id | classification still `safe`, ref still at the id, bundle verified, live-session guard | `branch-delete`: the ref |
+| `git-branch-delete` | none: a typed `git branch -d` that only the user runs | the object id | nothing | nothing |
+| `docker-rmi` | `Invoke-PlannedDockerRmi` | `sha256:` plus 64 hex | the engine's image id equals it, no container uses it | `docker-rm`: image id |
+| `docker-volume-rm` | `Invoke-PlannedDockerVolumeRm` | `<name>\|<UTC creation time>` | name and creation time match, no container references it | `docker-rm`: volume name |
+| `docker-builder-prune` | `Invoke-PlannedDockerBuilderPrune` | an absolute UTC cutoff in the past | no build in progress; derives `until=<N>s` from the cutoff plus 60 seconds | `docker-rm`: sizes before and after in the reason |
+| `registry-delete` | `Invoke-PlannedRegistryDelete` | `<key>\|<SHA-256 of the export>` | key on the allow list and not denied, a fresh export hashes to the approved value | `registry-remove`: the key, the export file as backup |
+| `task-delete` | `Invoke-PlannedTaskDelete` | SHA-256 of the task XML | not under `\Microsoft\`, every action's executable is gone, the XML hashes to the approved value | `task-remove`: the task path, the XML file as backup |
+
+The five `Invoke-Planned*` executors take `-Plan -ItemId -ExecutionLog
+-ExpectedPlanSha256 [-Stage5] [-Lot] [-CurrentFrozenListSha256]`
+(`Invoke-PlannedRegistryDelete` also `-AllowedKeys`). They always require a log
+and the plan's hash token, whatever `require_execution_log` says, and they
+refuse a plan with a pending item. The command runs as an argument array (never
+`-f`, never a shell string). The result has `Status` (`removed`, `refused`,
+`failed` or `unknown`), `Reason`, `Logged`, `BatchStopped`, `Backup` and
+`Command`. `-Runner <scriptblock>` replaces the process call for tests.
+
+### The approval token and Stage 5
+
+`-ExpectedPlanSha256` is the owner's explicit approval of the hash of the final
+list: the coordinator shows the `plan_sha256` and passes back the value the owner
+confirmed, and any other plan is refused (`plan-sha-mismatch`). There is no
+signature behind it (no HMAC): whoever holds the token and the file can run the
+plan, so the coordinator is the keeper of the token and never invents one. The
+executors and `Remove-Quarantine` always need it; `Invoke-SafeDelete` and
+`Move-ToQuarantine` need it only with `-Stage5`.
+
+`-Stage5` marks the final stage: the plan must be 100% approved, any `pending`,
+`rejected` or unknown-evidence item refuses every item of it, and it implies
+`-RequireFrozenList` and the provenance check. Rebuild the plan without the
+rejected items before the final stage. `-CurrentFrozenListSha256` is compared
+with the plan's `frozen_list_sha256` whenever it is passed (`frozen-list-changed`).
+
+## 12. From `report` to the first batch
+
+A walk-through for a new reader. The coordinator is the agent session; the owner
+is the person who answers. Placeholders in angle brackets are yours to fill; no
+snippet here depends on a real path.
+
+### 12.1 The report inputs
+
+Pick a work folder outside the skill, every target, every git work tree and every
+sync root. No collector script ships: the coordinator assembles three JSON files
+from the commands in the references (`scripts/owner.py` classifies collected
+facts, `scripts/catalog.py` matches paths against the catalog) and renders them.
+
+```bash
+"$SKILLS_PYTHON" "<skill-dir>/scripts/report.py" --candidates "<work-dir>/c.json" --excluded "<work-dir>/e.json" --measurements "<work-dir>/m.json" --out-dir "<work-dir>/report" --code "<skill-dir>/scripts" --catalog "<skill-dir>/config/catalog.json" --config "<skill-dir>/config/maintenance.json"
+```
+
+`--previous <report.json>` adds the diff; `--criteria` hashes a criteria file;
+without `--code` the script hashes its own folder. That header hash covers the
+whole `scripts` folder and is not the plan's `code_sha256`, so never compare
+the two. The output is `report.md` and `report.json` inside `--out-dir`.
+
+| File | Shape |
+|---|---|
+| `c.json` | A list (or `{"candidates": [...]}`) of items. Required: `id` (unique string) and `path`. Optional: `scope`, `kind`, `rule`, `signals` and `vetoes` (lists of text), `last_write`, `allocated_bytes`, `logical_bytes`, `cloud` (boolean), `reversibility` (`regenerable`, `recoverable`, `quarantine` or `irrecoverable`; anything else is read as `irrecoverable`), `batch`, `status` (`candidate`, `review`, `unknown`, `decision`, `approved`, `approved_blocked_by_evidence` or `retained`), `user_decision` (`approved` or `kept`), `evidence_state` (`ok` or `unknown`; anything else is read as `unknown`), `unit`, `destination_unit` and `result`. |
+| `e.json` | A list (or `{"excluded": [...]}`) of `{"path": "...", "reason": "...", "id": "...", "unit": "..."}`; only `path` is required. |
+| `m.json` | An object: `generated_at`, `hashes` (`code`, `catalog`, `config`, `criteria`), `admin` and `docker_available` (booleans), `scopes_run` and `partial_scopes` (scope names or aliases), `cloud_roots`, `free_before`, `free_after` and `written_bytes` (bytes per unit letter), `tolerance_percent` (default 10), `tolerance_bytes` (default 268435456), `admin_areas` and `covered_areas` (lists). A scope that is absent from `scopes_run`, or that is partial, forces its candidates to `unknown`. |
+
+### 12.2 Ask, then build the plan
+
+The owner answers each `review`, `unknown` and decision candidate
+(`references/discovery.md`). Only then does the coordinator build the plan, one
+plan per lot, holding only decided items:
+
+```powershell
+. "<skill-dir>/scripts/executors.ps1"
+$null = Import-MaintenanceConfig
+$hashes = Get-CurrentProvenanceHashes -ConfigPath (Get-ResolvedConfigPath) -CatalogPath (Get-ResolvedCatalogPath)
+$decided = [datetime]::UtcNow
+$items = @(
+    [ordered]@{
+        id = 'c-001'; action = 'delete'; recovery = 'regenerable'
+        path = '<absolute-path-of-the-folder>'; catalog_id = '<catalog-id>'
+        decision = 'approved'; decided_by = '<owner-name>'; decided_utc = $decided; evidence_state = 'ok'
+    }
+    [ordered]@{
+        id = 'c-002'; action = 'move'; recovery = 'quarantine'
+        path = '<absolute-path-of-the-folder>'; destination = '<quarantine-root>'
+        decision = 'approved'; decided_by = '<owner-name>'; decided_utc = $decided; evidence_state = 'ok'
+    }
+)
+$frozen = Get-StringSha256 -Text ((@($items | ForEach-Object { $_.id + '|' + $_.path }) | Sort-Object) -join "`n")
+$planFile = '<work-dir>/plan-lot1.json'
+$plan = New-CleanupPlan -Path $planFile -Items $items -CodeSha256 $hashes.code -ConfigSha256 $hashes.config -CatalogSha256 $hashes.catalog -FrozenListSha256 $frozen -RequireFrozenList
+$token = (Test-CleanupPlan -Plan $planFile).ComputedSha256
+```
+
+- Map each `c.json` row down to the plan's item fields (section 11); the set is
+  closed. For a path action the builder measures the path itself (kind, size,
+  last write, descendants) and fills those fields.
+- The decisions are part of each item and `plan_sha256` covers every item, so a
+  plan built before the answers cannot be reused: rebuild it after the answers,
+  and again whenever an answer changes (`-Force` overwrites an existing file).
+  A `pending` item refuses the whole plan, so a deferred item stays out of it.
+- The builder aborts on the first bad item (denied path, evidence `unknown`,
+  secret-shaped or link descendants without their `rule` token, a move with no
+  allowed destination); fix or drop that item and build again.
+- `New-CleanupPlan` returns the plan it just wrote and checked. The hashes of the
+  code, config and catalog come from `Get-CurrentProvenanceHashes`.
+- `frozen_list_sha256` is the hash of the list the owner answered. No helper
+  computes it: the convention above (sorted `id|path` lines) is the caller's,
+  and the same expression must run again at execution to pass
+  `-CurrentFrozenListSha256`.
+- Show the owner the final list, its total and `$token` (the `plan_sha256`); the
+  owner's confirmation of that hash is the approval that `-ExpectedPlanSha256`
+  carries. The coordinator keeps the token; nothing signs it.
+
+### 12.3 Delete and move
+
+```powershell
+$log = New-ExecutionLog -Root '<cold-storage-root>' -RunId '<run-id>'
+$done = Invoke-SafeDelete -Path '<absolute-path-of-the-folder>' -Plan $planFile -ItemId 'c-001' -ExecutionLog $log -Lot 'lot1' -ExpectedPlanSha256 $token -CurrentFrozenListSha256 $frozen
+$done.Status
+$item = (Get-Content -LiteralPath $planFile -Raw | ConvertFrom-Json).items | Where-Object { $_.id -eq 'c-002' }
+$moved = Move-ToQuarantine -Path $item.path -QuarantineRoot '<quarantine-root>' -PlanItem $item -Plan $planFile -ExpectedPlanSha256 $token -ExecutionLog $log -Lot 'lot1'
+$all = Invoke-QuarantineBatch -Plan $planFile -QuarantineRoot '<quarantine-root>' -ExpectedPlanSha256 $token -ExecutionLog $log -Lot 'lot1'
+```
+
+- The final lot adds `-Stage5`, which needs a plan with every item `approved`.
+- Signatures: `Move-ToQuarantine -Path -QuarantineRoot -PlanItem -Plan
+  [-RetentionClass] [-RetentionDays] [-ExpectedPlanSha256] [-Stage5]
+  [-CurrentFrozenListSha256] [-ExecutionLog] [-Lot]`; `Invoke-QuarantineBatch
+  -Plan -QuarantineRoot [-ItemIds]` with the same optional arguments;
+  `Restore-Quarantine -ReceiptPath`; `Remove-Quarantine -ReceiptPath
+  -ValidationDone -Plan -ExpectedPlanSha256 [-Stage5] [-ExecutionLog] [-Lot]`.
+- `Move-ToQuarantine` needs the destination of the item to equal `-QuarantineRoot`,
+  an existing folder on another volume that is not under a sync root. The default
+  retention class `one-time-work` never expires; pass `-RetentionClass
+  operational -RetentionDays <days>` for a copy that may be removed later.
+- `Restore-Quarantine -ReceiptPath <receipt>` puts the origin back from the
+  receipt, removes the quarantine copy and writes nothing to the log.
+  `Remove-Quarantine -ReceiptPath <receipt> -ValidationDone -Plan <plan file>
+  -ExpectedPlanSha256 <token> -ExecutionLog <log> -Lot <lot>` deletes an expired
+  `operational` copy; keep the plan file whose hash is in the receipt.
+- `Invoke-SafeDelete -Exempt -CatalogId <id>` replaces `-Plan` for the one
+  folder a catalog entry names (`references/catalog.md`).
+
+### 12.4 Docker, registry and scheduled tasks
+
+These actions have no path to re-measure, so the identity is the thing the owner
+approved. The coordinator reads it from the live state, puts it in the item and
+builds the plan as in 12.2 (`path` is the label in the table of section 11,
+`bytes` and `kind` are free):
+
+```powershell
+$imageId = docker image inspect --format '{{.Id}}' '<image-reference>'
+$created = ConvertTo-EngineUtc -Text (docker volume inspect --format '{{.CreatedAt}}' '<volume-name>')
+$volumeIdentity = '<volume-name>|' + $created
+$cutoff = Format-PlanTimestamp -Value ([datetime]::UtcNow.AddHours(-720))
+reg export '<hive>\Software\<vendor>' '<work-dir>/key.reg' /y
+$keyIdentity = '<hive>\Software\<vendor>|' + (Get-RegistryExportSha256 -Text ([System.IO.File]::ReadAllText('<work-dir>/key.reg')))
+$taskXml = @(Export-ScheduledTask -TaskPath '<\Folder\>' -TaskName '<task-name>') -join "`n"
+$taskIdentity = Get-TaskXmlSha256 -Text $taskXml
+Invoke-PlannedDockerRmi -Plan $planFile -ItemId 'd-001' -ExecutionLog $log -Lot 'lot2' -ExpectedPlanSha256 $token
+Invoke-PlannedDockerVolumeRm -Plan $planFile -ItemId 'd-002' -ExecutionLog $log -Lot 'lot2' -ExpectedPlanSha256 $token
+Invoke-PlannedDockerBuilderPrune -Plan $planFile -ItemId 'd-003' -ExecutionLog $log -Lot 'lot2' -ExpectedPlanSha256 $token
+Invoke-PlannedRegistryDelete -Plan $planFile -ItemId 'r-001' -ExecutionLog $log -Lot 'lot3' -ExpectedPlanSha256 $token
+Invoke-PlannedTaskDelete -Plan $planFile -ItemId 't-001' -ExecutionLog $log -Lot 'lot3' -ExpectedPlanSha256 $token
+```
+
+Each call is one item; a failure or an unknown result stops the lot. The registry
+key must be on the allow list (`config.registry_delete_allow`) and the item's
+`path` must equal the key. A scheduled task's `path` is `\Folder\TaskName`. A
+`docker-builder-prune` item's identity is the cutoff, and the executor derives the
+relative `until` filter from it at run time.
+
+### 12.5 Branches
+
+`classify` is read-only; the owner decides branch by branch; the plan has one
+`git-update-ref-delete` item per local branch (`path` `refs/heads/<name>`) or one
+`git-push-delete` item per remote branch (`path` `refs/remotes/<remote>/<name>`),
+with the `tip_oid` that `classify` printed as `approved_identity`:
+
+```bash
+"$SKILLS_PYTHON" "<skill-dir>/scripts/git_predicates.py" classify --repo "<repo>" --base "<base>"
+"$SKILLS_PYTHON" "<skill-dir>/scripts/git_predicates.py" delete --repo "<repo>" --base "<base>" --plan "<plan file>" --expected-plan-sha256 "<token>" --execution-log "<git-run-folder>/execution-log.jsonl" --backup-dir "<cold-storage-root>/bundles" --cold-storage-root "<cold-storage-root>"
+```
+
+The second command is the dry run; the same line with `--apply` runs it. Remote
+branches add `--remote <remote>` and a remote base. Use a run log of its own for
+branches: `git_predicates.py` stops on any failure anywhere in its log, whatever
+the lot. A typed `git branch -d` or the forced form is never part of this flow.
+
+### 12.6 Logs, receipts and resuming
+
+- The log is `<cold-storage-root>/maintenance/<run-id>/execution-log.jsonl`;
+  registry exports and task XML land in the same folder. Quarantine receipts are
+  `<quarantine-root>/receipts/<12 hex of the plan hash>_<item id>.jsonl`.
+- `Test-ExecutionLogComplete -Log $log -Plan $planFile` says whether every item
+  has a final line; `Get-ExecutionLogSummary -Log $log` totals them.
+- A lot (and every lot of the same plan hash) stops after a `failed` or
+  `unknown` result, or while an attempt is open. `Resolve-ExecutionLogAttempt
+  -Log $log -AttemptId <id> -Outcome <ok|skipped|failed> -Reason <text>` closes
+  only an open attempt, after the real state was checked; a failed result stays
+  and blocks that plan. To retry, rebuild the plan (a new hash), get the owner's
+  confirmation of the new token and use a new lot. A corrupt line in the middle
+  of a log stops everything for that log: start a new run id.

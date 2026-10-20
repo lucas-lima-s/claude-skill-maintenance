@@ -24,6 +24,7 @@ KEY_PHRASE = (
     "after a verified git bundle, rules 1 to 3 and the R rule"
 )
 UNKNOWN_OID = "0123456789abcdef0123456789abcdef01234567"
+PROTECTED_SDDL = "O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-1-2-3-1001)"
 
 
 @pytest.fixture(autouse=True)
@@ -36,6 +37,30 @@ def isolated_git_environment(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("GIT_AUTHOR_EMAIL", "author@invalid.example")
     monkeypatch.setenv("GIT_COMMITTER_NAME", "Test Author")
     monkeypatch.setenv("GIT_COMMITTER_EMAIL", "author@invalid.example")
+
+
+@pytest.fixture(autouse=True)
+def neutral_probes(monkeypatch):
+    monkeypatch.setattr(gp, "PROBES", quiet_probes())
+
+
+def quiet_probes(**overrides: Any):
+    values: dict[str, Any] = {
+        "env": {},
+        "registry_reader": lambda: [],
+        "sddl_reader": lambda _path: PROTECTED_SDDL,
+        "mode_reader": lambda _path: 0o700,
+        "windows": True,
+    }
+    values.update(overrides)
+    return gp.Probes(**values)
+
+
+@pytest.fixture
+def cold_root(tmp_path: Path) -> Path:
+    root = tmp_path / "cold"
+    root.mkdir()
+    return root
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -60,10 +85,33 @@ def new_repo(path: Path) -> Path:
     return path
 
 
-def squash_into_main(repo: Path, branch: str, message: str = "squash") -> None:
+def squash_into_main(repo: Path, branch: str, message: str = "squash") -> str:
     git(repo, "switch", "-q", "main")
     git(repo, "merge", "-q", "--squash", branch)
     git(repo, "commit", "-q", "-m", message)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def make_log(base: Path, run: str = "run-test") -> Path:
+    directory = base / "log-root" / "maintenance" / run
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "execution-log.jsonl"
+    path.touch()
+    return path
+
+
+def approval_for(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "plan_sha256": "a" * 64,
+        "items": {
+            entry["ref"]: {"id": f"item-{index:04d}", "oid": entry["tip_oid"]} for index, entry in enumerate(entries)
+        },
+    }
+
+
+@pytest.fixture
+def journal(tmp_path: Path):
+    return gp.ExecutionJournal(make_log(tmp_path), "test-lot")
 
 
 class FakeGh:
@@ -158,9 +206,9 @@ def test_rule2_squash_merged_pr_with_tip_equal_to_head(repo: Path):
     git(repo, "switch", "-q", "-c", "feature/squashed")
     commit(repo, "one.txt")
     tip = commit(repo, "two.txt")
-    squash_into_main(repo, "feature/squashed")
+    merge = squash_into_main(repo, "feature/squashed")
     gh = FakeGh()
-    gh.add(10, "feature/squashed", "main", "MERGED", tip)
+    gh.add(10, "feature/squashed", "main", "MERGED", tip, merge)
     result = classify(repo, "feature/squashed", gh)
     assert (result["rule"], result["delete_flag"], result["status"]) == (2, "-D", "safe")
     assert result["head_ref_oid"] == tip
@@ -182,9 +230,9 @@ def test_rule2_tip_is_ancestor_of_the_pr_head(repo: Path):
     older = commit(repo, "older.txt")
     newer = commit(repo, "newer.txt")
     git(repo, "branch", "feature/older", older)
-    squash_into_main(repo, "feature/newer-copy")
+    merge = squash_into_main(repo, "feature/newer-copy")
     gh = FakeGh()
-    gh.add(11, "feature/older", "main", "MERGED", newer)
+    gh.add(11, "feature/older", "main", "MERGED", newer, merge)
     result = classify(repo, "feature/older", gh)
     assert result["tip_oid"] == older
     assert (result["rule"], result["status"]) == (2, "safe")
@@ -193,13 +241,13 @@ def test_rule2_tip_is_ancestor_of_the_pr_head(repo: Path):
 def test_rule3_commits_after_the_pr_head_present_in_the_base(repo: Path):
     git(repo, "switch", "-q", "-c", "feature/ahead")
     head = commit(repo, "ahead1.txt")
-    squash_into_main(repo, "feature/ahead", "first squash")
+    merge = squash_into_main(repo, "feature/ahead", "first squash")
     git(repo, "switch", "-q", "feature/ahead")
     extra = commit(repo, "ahead2.txt")
     git(repo, "switch", "-q", "main")
     git(repo, "cherry-pick", extra)
     gh = FakeGh()
-    gh.add(12, "feature/ahead", "main", "MERGED", head)
+    gh.add(12, "feature/ahead", "main", "MERGED", head, merge)
     result = classify(repo, "feature/ahead", gh)
     assert (result["rule"], result["delete_flag"], result["status"]) == (3, "-D", "safe")
 
@@ -207,12 +255,12 @@ def test_rule3_commits_after_the_pr_head_present_in_the_base(repo: Path):
 def test_rule3_tip_ahead_with_range_outside_the_base_is_pending(repo: Path):
     git(repo, "switch", "-q", "-c", "feature/ahead")
     head = commit(repo, "ahead1.txt")
-    squash_into_main(repo, "feature/ahead", "first squash")
+    merge = squash_into_main(repo, "feature/ahead", "first squash")
     git(repo, "switch", "-q", "feature/ahead")
     commit(repo, "ahead2.txt")
     git(repo, "switch", "-q", "main")
     gh = FakeGh()
-    gh.add(13, "feature/ahead", "main", "MERGED", head)
+    gh.add(13, "feature/ahead", "main", "MERGED", head, merge)
     result = classify(repo, "feature/ahead", gh)
     assert result["status"] == "pending"
     assert "not in the base" in result["reason"]
@@ -222,12 +270,12 @@ def test_rule4_amended_branch_needs_patch_equivalence_and_a_merged_pr(repo: Path
     git(repo, "switch", "-q", "-c", "feature/amended")
     commit(repo, "am1.txt")
     old_tip = commit(repo, "am2.txt")
-    squash_into_main(repo, "feature/amended")
+    merge = squash_into_main(repo, "feature/amended")
     git(repo, "switch", "-q", "feature/amended")
     git(repo, "commit", "-q", "--amend", "-m", "reworded")
     git(repo, "switch", "-q", "main")
     gh = FakeGh()
-    gh.add(14, "feature/amended", "main", "MERGED", old_tip)
+    gh.add(14, "feature/amended", "main", "MERGED", old_tip, merge)
     result = classify(repo, "feature/amended", gh)
     assert (result["rule"], result["delete_flag"], result["status"]) == (4, "-D", "safe")
     without_pr = classify(repo, "feature/amended", FakeGh())
@@ -239,14 +287,14 @@ def test_rule4_content_not_in_base_stays_pending(repo: Path):
     git(repo, "switch", "-q", "-c", "feature/rewritten")
     commit(repo, "rw1.txt")
     old_tip = commit(repo, "rw2.txt")
-    squash_into_main(repo, "feature/rewritten")
+    merge = squash_into_main(repo, "feature/rewritten")
     git(repo, "switch", "-q", "feature/rewritten")
     (repo / "unrelated.txt").write_text("new content", encoding="utf-8")
     git(repo, "add", "unrelated.txt")
     git(repo, "commit", "-q", "--amend", "-m", "rewritten with new content")
     git(repo, "switch", "-q", "main")
     gh = FakeGh()
-    gh.add(15, "feature/rewritten", "main", "MERGED", old_tip)
+    gh.add(15, "feature/rewritten", "main", "MERGED", old_tip, merge)
     result = classify(repo, "feature/rewritten", gh)
     assert result["status"] == "pending"
     assert "not in the base" in result["reason"]
@@ -256,12 +304,12 @@ def test_commit_tree_probe_never_writes_objects_into_the_original_repo(repo: Pat
     git(repo, "switch", "-q", "-c", "feature/amended")
     commit(repo, "am1.txt")
     old_tip = commit(repo, "am2.txt")
-    squash_into_main(repo, "feature/amended")
+    merge = squash_into_main(repo, "feature/amended")
     git(repo, "switch", "-q", "feature/amended")
     git(repo, "commit", "-q", "--amend", "-m", "reworded")
     git(repo, "switch", "-q", "main")
     gh = FakeGh()
-    gh.add(16, "feature/amended", "main", "MERGED", old_tip)
+    gh.add(16, "feature/amended", "main", "MERGED", old_tip, merge)
     before = git(repo, "count-objects", "-v")
     objects_before = sorted(path.name for path in (repo / ".git" / "objects").rglob("*") if path.is_file())
     assert classify(repo, "feature/amended", gh)["rule"] == 4
@@ -283,7 +331,7 @@ def test_diverged_tip_with_multiple_merge_bases_is_pending(repo: Path):
     git(repo, "switch", "-q", "main")
     assert len(git(repo, "merge-base", "--all", "main", "feature/cross").split()) == 2
     gh = FakeGh()
-    gh.add(17, "feature/cross", "main", "MERGED", side_oid)
+    gh.add(17, "feature/cross", "main", "MERGED", side_oid, main_one)
     result = classify(repo, "feature/cross", gh)
     assert result["status"] == "pending"
     assert "inconclusive" in result["reason"]
@@ -295,7 +343,7 @@ def test_head_ref_oid_unavailable_or_unknown_locally_is_pending(repo: Path):
     git(repo, "switch", "-q", "main")
     for oid, expected in ((None, "headRefOid unavailable"), (UNKNOWN_OID, "not available locally")):
         gh = FakeGh()
-        gh.add(18, "feature/missing-oid", "main", "MERGED", oid)
+        gh.add(18, "feature/missing-oid", "main", "MERGED", oid, git(repo, "rev-parse", "main"))
         result = classify(repo, "feature/missing-oid", gh)
         assert result["status"] == "pending"
         assert expected in result["reason"]
@@ -361,7 +409,7 @@ def test_configured_protected_names_are_never(repo: Path):
     assert result["never"] is True
 
 
-def build_stack(repo: Path, merge_child_before_parent: bool) -> dict[str, str]:
+def build_stack(repo: Path, merge_child_before_parent: bool, with_dev: bool = True) -> dict[str, str]:
     git(repo, "switch", "-q", "-c", "feature/stack-a", "main")
     parent_first = commit(repo, "stack-a.txt")
     git(repo, "switch", "-q", "-c", "feature/stack-b", "feature/stack-a")
@@ -376,13 +424,24 @@ def build_stack(repo: Path, merge_child_before_parent: bool) -> dict[str, str]:
         git(repo, "merge", "-q", "--no-ff", "-m", "merge child into parent", "feature/stack-b")
         child_merge = git(repo, "rev-parse", "HEAD")
     git(repo, "switch", "-q", "main")
-    return {"child_tip": child_tip, "child_merge": child_merge, "parent_head": parent_head}
+    parent_merge = UNKNOWN_OID
+    if with_dev:
+        git(repo, "switch", "-q", "-c", "dev", "main")
+        git(repo, "merge", "-q", "--no-ff", "-m", "merge parent into dev", parent_head)
+        parent_merge = git(repo, "rev-parse", "HEAD")
+        git(repo, "switch", "-q", "main")
+    return {
+        "child_tip": child_tip,
+        "child_merge": child_merge,
+        "parent_head": parent_head,
+        "parent_merge": parent_merge,
+    }
 
 
 def stack_gh(oids: dict[str, str]) -> FakeGh:
     gh = FakeGh()
     gh.add(30, "feature/stack-b", "feature/stack-a", "MERGED", oids["child_tip"], oids["child_merge"])
-    gh.add(31, "feature/stack-a", "dev", "MERGED", oids["parent_head"], UNKNOWN_OID)
+    gh.add(31, "feature/stack-a", "dev", "MERGED", oids["parent_head"], oids["parent_merge"])
     return gh
 
 
@@ -401,10 +460,18 @@ def test_chain_merged_into_the_parent_after_the_parent_merged_is_pending(repo: P
 
 def test_chain_without_a_resolvable_merge_commit_is_pending(repo: Path):
     oids = build_stack(repo, merge_child_before_parent=True)
+    assert classify(repo, "feature/stack-b", stack_gh(oids))["status"] == "safe"
     gh = stack_gh(oids)
     gh.prs[0]["mergeCommit"] = None
     result = classify(repo, "feature/stack-b", gh)
     assert result["status"] == "pending"
+
+
+def test_chain_ending_in_a_preserved_base_that_does_not_exist_is_pending(repo: Path):
+    oids = build_stack(repo, merge_child_before_parent=True, with_dev=False)
+    result = classify(repo, "feature/stack-b", stack_gh(oids))
+    assert result["status"] == "pending"
+    assert "not integrated" in result["reason"]
 
 
 def test_merge_commit_inside_the_base_proves_integration_for_a_non_preserved_base(repo: Path):
@@ -453,16 +520,19 @@ def build_safe_branches(repo: Path, count: int = 2) -> list[dict[str, Any]]:
     return entries
 
 
-def test_plan_lists_bundle_verify_list_heads_manifest_then_delete(repo: Path, tmp_path: Path):
+def test_plan_lists_bundle_verify_list_heads_manifest_then_delete(repo: Path, cold_root: Path):
     entries = build_safe_branches(repo)
-    plan = gp.plan_branch_deletion(repo, entries, tmp_path / "backup", stamp="20260101T000000Z")
+    plan = gp.plan_branch_deletion(
+        repo, entries, cold_root / "backup", stamp="20260101T000000Z", cold_storage_root=cold_root
+    )
     assert plan["ok"] is True
+    assert plan["cold_storage"]["ok"] is True
     steps = [step["step"] for step in plan["steps"]]
     assert steps == ["bundle", "verify", "list-heads", "manifest", "delete", "delete"]
     assert plan["steps"][0]["argv"][3:6] == [
         "bundle",
         "create",
-        str(tmp_path / "backup" / "20260101T000000Z-local.bundle"),
+        str(cold_root / "backup" / "20260101T000000Z-local.bundle"),
     ]
 
 
@@ -483,22 +553,34 @@ def test_plan_refuses_contradictory_lists(repo: Path, tmp_path: Path):
     assert "keep list" in joined
 
 
-def test_plan_refuses_pending_never_and_backup_inside_the_repo(repo: Path):
+def test_plan_refuses_pending_never_and_backup_inside_the_repo(repo: Path, cold_root: Path):
     git(repo, "branch", "feature/pending")
     pending = dict(classify(repo, "feature/pending", FakeGh()), status="pending")
-    plan = gp.plan_branch_deletion(repo, [pending], repo / "backups")
+    plan = gp.plan_branch_deletion(repo, [pending], repo / "backups", cold_storage_root=cold_root)
     assert plan["ok"] is False
     assert any("not classified safe" in error for error in plan["errors"])
     assert any("inside the repository" in error for error in plan["errors"])
 
 
-def test_apply_runs_bundle_verify_list_heads_manifest_before_any_deletion(repo: Path, tmp_path: Path):
+def test_apply_runs_bundle_verify_list_heads_manifest_before_any_deletion(repo: Path, cold_root: Path, journal):
     entries = build_safe_branches(repo)
-    backup = tmp_path / "backup"
-    plan = gp.plan_branch_deletion(repo, entries, backup, stamp="20260101T000000Z")
+    backup = cold_root / "backup"
+    plan = gp.plan_branch_deletion(
+        repo,
+        entries,
+        backup,
+        stamp="20260101T000000Z",
+        cold_storage_root=cold_root,
+        approval=approval_for(entries),
+    )
     recorder = Recorder()
     report = gp.execute_deletion_plan(
-        repo, plan, apply=True, guard=lambda _repo: {"blocked": False, "reasons": []}, git=recorder
+        repo,
+        plan,
+        apply=True,
+        guard=lambda _repo: {"blocked": False, "reasons": []},
+        git=recorder,
+        journal=journal,
     )
     assert report["aborted"] is None
     assert [event["event"] for event in report["events"]] == [
@@ -523,17 +605,26 @@ def test_apply_runs_bundle_verify_list_heads_manifest_before_any_deletion(repo: 
     assert manifest["bundle"]["sha256"] == hashlib.sha256(bundle.read_bytes()).hexdigest()
     assert manifest["bundle"]["bytes"] == bundle.stat().st_size
     assert {entry["ref"] for entry in manifest["entries"]} == {entry["ref"] for entry in entries}
+    assert manifest["cold_storage"]["ok"] is True
+    assert manifest["cold_storage"]["checks"]["outside_sync"]["status"] == "pass"
     listed = git(repo, "bundle", "list-heads", str(bundle))
     for entry in entries:
         assert f"{entry['tip_oid']} {entry['ref']}" in listed
 
 
-def test_failed_bundle_verification_deletes_nothing(repo: Path, tmp_path: Path):
+def test_failed_bundle_verification_deletes_nothing(repo: Path, cold_root: Path, journal):
     entries = build_safe_branches(repo)
-    plan = gp.plan_branch_deletion(repo, entries, tmp_path / "backup")
+    plan = gp.plan_branch_deletion(
+        repo, entries, cold_root / "backup", cold_storage_root=cold_root, approval=approval_for(entries)
+    )
     recorder = Recorder(fail_prefix=("bundle", "verify"))
     report = gp.execute_deletion_plan(
-        repo, plan, apply=True, guard=lambda _repo: {"blocked": False, "reasons": []}, git=recorder
+        repo,
+        plan,
+        apply=True,
+        guard=lambda _repo: {"blocked": False, "reasons": []},
+        git=recorder,
+        journal=journal,
     )
     assert report["aborted"] == "bundle verification failed"
     assert recorder.index("update-ref", "-d") == -1
@@ -541,29 +632,41 @@ def test_failed_bundle_verification_deletes_nothing(repo: Path, tmp_path: Path):
         assert git(repo, "rev-parse", entry["ref"]) == entry["tip_oid"]
 
 
-def test_blocked_live_session_guard_stops_before_the_bundle(repo: Path, tmp_path: Path):
+def test_blocked_live_session_guard_stops_before_the_bundle(repo: Path, cold_root: Path, journal):
     entries = build_safe_branches(repo)
-    plan = gp.plan_branch_deletion(repo, entries, tmp_path / "backup")
+    plan = gp.plan_branch_deletion(
+        repo, entries, cold_root / "backup", cold_storage_root=cold_root, approval=approval_for(entries)
+    )
     report = gp.execute_deletion_plan(
-        repo, plan, apply=True, guard=lambda _repo: {"blocked": True, "reasons": ["a session is open"]}
+        repo,
+        plan,
+        apply=True,
+        guard=lambda _repo: {"blocked": True, "reasons": ["a session is open"]},
+        journal=journal,
     )
     assert report["aborted"].startswith("live session guard")
-    assert not (tmp_path / "backup").exists()
+    assert not (cold_root / "backup").exists()
     for entry in entries:
         assert git(repo, "rev-parse", entry["ref"]) == entry["tip_oid"]
 
 
-def test_dry_run_changes_nothing(repo: Path, tmp_path: Path):
+def test_dry_run_creates_nothing_and_runs_only_read_only_git(repo: Path, tmp_path: Path, cold_root: Path):
     entries = build_safe_branches(repo)
     refs_before = ref_snapshot(repo)
     files_before = tree_snapshot(tmp_path)
-    plan = gp.plan_branch_deletion(repo, entries, tmp_path / "backup")
-    report = gp.execute_deletion_plan(repo, plan, apply=False)
+    dirs_before = sorted(path for path in tmp_path.rglob("*") if path.is_dir())
+    recorder = Recorder()
+    plan = gp.plan_branch_deletion(repo, entries, cold_root / "backup", cold_storage_root=cold_root, git=recorder)
+    report = gp.execute_deletion_plan(repo, plan, apply=False, git=recorder)
+    assert plan["cold_storage"]["ok"] is True
     assert report["dry_run"] is True and report["applied"] is False and report["deleted"] == []
     assert report["would"][0] == "bundle"
     assert ref_snapshot(repo) == refs_before
     assert tree_snapshot(tmp_path) == files_before
-    assert not (tmp_path / "backup").exists()
+    assert sorted(path for path in tmp_path.rglob("*") if path.is_dir()) == dirs_before
+    assert not (cold_root / "backup").exists()
+    forbidden = {"bundle", "update-ref", "push", "fetch", "clone", "branch", "commit-tree"}
+    assert not [call for call in recorder.calls if call[0] in forbidden]
 
 
 def test_local_delete_uses_update_ref_bound_to_the_oid(repo: Path):
@@ -640,13 +743,17 @@ def remote_head_names(origin: Path) -> set[str]:
     }
 
 
-def test_remote_deletion_is_bundled_then_removed_with_a_lease(remote_pair, tmp_path: Path):
+def test_remote_deletion_is_bundled_then_removed_with_a_lease(remote_pair, tmp_path: Path, journal):
     origin, work = remote_pair
     entry = remote_entry(work)
-    plan = gp.plan_branch_deletion(work, [entry], tmp_path / "backup", scope="remote")
+    cold = tmp_path / "cold"
+    cold.mkdir()
+    plan = gp.plan_branch_deletion(
+        work, [entry], cold / "backup", scope="remote", cold_storage_root=cold, approval=approval_for([entry])
+    )
     assert [step["step"] for step in plan["steps"]][:2] == ["fetch", "bundle"]
     recorder = Recorder()
-    report = gp.execute_deletion_plan(work, plan, apply=True, pr_lookup=FakeGh(), git=recorder)
+    report = gp.execute_deletion_plan(work, plan, apply=True, pr_lookup=FakeGh(), git=recorder, journal=journal)
     assert report["aborted"] is None
     assert report["final_check"]["ok"] is True
     assert remote_head_names(origin) == {"refs/heads/main"}
@@ -669,12 +776,16 @@ def test_remote_oid_change_aborts_the_deletion(remote_pair, tmp_path: Path):
     assert "refs/heads/feature/remote-one" in remote_head_names(origin)
 
 
-def test_remote_oid_change_after_fetch_aborts_before_the_bundle(remote_pair, tmp_path: Path):
+def test_remote_oid_change_after_fetch_aborts_before_the_bundle(remote_pair, tmp_path: Path, journal):
     origin, work = remote_pair
     entry = remote_entry(work)
-    plan = gp.plan_branch_deletion(work, [entry], tmp_path / "backup", scope="remote")
+    cold = tmp_path / "cold"
+    cold.mkdir()
+    plan = gp.plan_branch_deletion(
+        work, [entry], cold / "backup", scope="remote", cold_storage_root=cold, approval=approval_for([entry])
+    )
     advance_remote(tmp_path, origin, "feature/remote-one")
-    report = gp.execute_deletion_plan(work, plan, apply=True, pr_lookup=FakeGh())
+    report = gp.execute_deletion_plan(work, plan, apply=True, pr_lookup=FakeGh(), journal=journal)
     assert "changed after fetch" in report["aborted"]
     assert not Path(plan["bundle"]).exists()
     assert "refs/heads/feature/remote-one" in remote_head_names(origin)
@@ -806,11 +917,15 @@ def test_orphan_archive_excludes_node_modules_and_secrets_and_verifies(repo: Pat
     worktrees.mkdir(parents=True)
     make_dangling_orphan(worktrees, "orphan-dangling")
     orphan = next(item for item in gp.find_orphan_worktrees(repo) if item["name"] == "orphan-dangling")
-    destination = tmp_path / "zips"
-    preview = gp.archive_orphan_worktree(orphan, destination)
-    assert preview["applied"] is False and not destination.exists()
+    cold = tmp_path / "cold"
+    cold.mkdir()
+    destination = cold / "zips"
+    preview = gp.archive_orphan_worktree(orphan, destination, cold_storage_root=cold)
+    assert preview["applied"] is False and preview["refused"] is None and not destination.exists()
     assert sorted(preview["files"]) == [".git", ".hidden-config", "src/app.py"]
-    record = gp.archive_orphan_worktree(orphan, destination, apply=True)
+    assert sorted(preview["excluded_secret_shaped"]) == [".env", "server.pem"]
+    assert preview["excluded_secret_count"] == 2
+    record = gp.archive_orphan_worktree(orphan, destination, apply=True, cold_storage_root=cold)
     assert record["applied"] is True and record["verified"] is True
     with zipfile.ZipFile(record["archive"]) as bundle:
         names = bundle.namelist()
@@ -864,9 +979,18 @@ def test_guard_fails_closed_when_processes_cannot_be_listed(repo: Path):
     unknown = gp.live_session_guard(repo, process_scanner=scanner("unavailable", []), now=10**12)
     assert unknown["blocked"] is True and "process scan" in unknown["reasons"][0]
     confirmed = gp.live_session_guard(
-        repo, process_scanner=scanner("partial", []), now=10**12, sessions_confirmed_closed=True
+        repo,
+        process_scanner=scanner("partial", []),
+        now=10**12,
+        confirmation={"by": "the repository owner", "utc": "2026-01-01T00:00:00+00:00", "repo": str(repo)},
     )
     assert confirmed["blocked"] is False and confirmed["process_scan"] == "confirmed-closed"
+    assert confirmed["confirmation"]["by"] == "the repository owner"
+    assert confirmed["confirmation"]["process_scan"] == "partial"
+    nameless = gp.live_session_guard(
+        repo, process_scanner=scanner("partial", []), now=10**12, confirmation={"by": "  ", "repo": str(repo)}
+    )
+    assert nameless["blocked"] is True and nameless["confirmation"] is None
 
 
 def test_guard_blocks_on_a_command_line_that_mentions_the_repo(repo: Path):
@@ -962,7 +1086,81 @@ def run_cli(capsys, *argv: str) -> tuple[int, Any]:
     return code, json.loads(out) if out.strip() else None
 
 
-def test_cli_classify_and_dry_run_delete_change_nothing(repo: Path, tmp_path: Path, monkeypatch, capsys):
+def write_plan(path: Path, items: list[dict[str, Any]]) -> str:
+    plan: dict[str, Any] = {
+        "version": 2,
+        "created_utc": "2026-01-01T00:00:00.0000000Z",
+        "hashes": {"code_sha256": "b" * 64, "config_sha256": "c" * 64, "catalog_sha256": "d" * 64},
+        "frozen_list_sha256": None,
+        "items": items,
+    }
+    plan["plan_sha256"] = gp.plan_sha256(plan)
+    path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    return plan["plan_sha256"]
+
+
+def plan_item(
+    item_id: str,
+    ref: str,
+    oid: str,
+    action: str = "git-update-ref-delete",
+    decision: str = "approved",
+    **overrides: Any,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": item_id,
+        "path": ref,
+        "kind": "git-ref",
+        "action": action,
+        "bytes": None,
+        "mtime_utc": None,
+        "recovery": "recoverable",
+        "catalog_id": None,
+        "rule": None,
+        "backup": None,
+        "destination": None,
+        "approved_identity": oid,
+        "decision": decision,
+        "decided_by": "the owner",
+        "decided_utc": "2026-01-01T00:00:00.0000000Z",
+        "evidence_state": "ok",
+        "links_inside": None,
+        "secret_shaped": None,
+        "protected_count": None,
+        "unverifiable": None,
+    }
+    item.update(overrides)
+    return item
+
+
+def local_plan_items(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [plan_item(f"i{index}", entry["ref"], entry["tip_oid"]) for index, entry in enumerate(entries)]
+
+
+def delete_args(repo: Path, cold_root: Path, plan_file: Path, digest: str, log: Path, *extra: str) -> list[str]:
+    return [
+        "delete",
+        "--repo",
+        str(repo),
+        "--base",
+        "main",
+        "--backup-dir",
+        str(cold_root / "backup"),
+        "--cold-storage-root",
+        str(cold_root),
+        "--plan",
+        str(plan_file),
+        "--expected-plan-sha256",
+        digest,
+        "--execution-log",
+        str(log),
+        *extra,
+    ]
+
+
+def test_cli_classify_and_dry_run_delete_change_nothing(
+    repo: Path, tmp_path: Path, cold_root: Path, monkeypatch, capsys
+):
     entries = build_safe_branches(repo)
     git(repo, "branch", "feature/unmerged", "main")
     git(repo, "switch", "-q", "feature/unmerged")
@@ -975,32 +1173,51 @@ def test_cli_classify_and_dry_run_delete_change_nothing(repo: Path, tmp_path: Pa
     assert by_name["main"]["never"] is True
     assert by_name["feature/unmerged"]["status"] == "pending"
     assert all(by_name[entry["branch"]]["rule"] == 1 for entry in entries)
+    plan_file = tmp_path / "plan.json"
+    digest = write_plan(plan_file, local_plan_items(entries))
+    log = make_log(tmp_path)
     refs_before = ref_snapshot(repo)
     files_before = tree_snapshot(tmp_path)
-    code, payload = run_cli(
-        capsys, "delete", "--repo", str(repo), "--base", "main", "--backup-dir", str(tmp_path / "backup")
-    )
+    code, payload = run_cli(capsys, *delete_args(repo, cold_root, plan_file, digest, log))
     assert code == 0
     assert payload["report"]["dry_run"] is True
-    assert {item["branch"] for item in payload["pending"]} >= {"main", "feature/unmerged"}
+    assert payload["plan"]["cold_storage"]["ok"] is True
+    assert payload["refusals"] == []
     assert ref_snapshot(repo) == refs_before
     assert tree_snapshot(tmp_path) == files_before
+    assert log.read_bytes() == b""
 
 
 def test_cli_apply_is_blocked_by_a_fresh_repository_then_runs_when_quiet(
-    repo: Path, tmp_path: Path, monkeypatch, capsys
+    repo: Path, tmp_path: Path, cold_root: Path, monkeypatch, capsys
 ):
     entries = build_safe_branches(repo)
     monkeypatch.setattr(gp, "gh_pr_lookup", FakeGh())
-    base_args = ["delete", "--repo", str(repo), "--base", "main", "--backup-dir", str(tmp_path / "backup")]
-    branches = [arg for entry in entries for arg in ("--branch", entry["branch"])]
-    blocked_code, blocked = run_cli(capsys, *base_args, *branches, "--apply", "--confirmed-closed")
+    plan_file = tmp_path / "plan.json"
+    digest = write_plan(plan_file, local_plan_items(entries))
+    log = make_log(tmp_path)
+    base_args = delete_args(repo, cold_root, plan_file, digest, log)
+    confirm = ["--confirmed-closed", str(repo), "--confirmed-by", "the repository owner"]
+    blocked_code, blocked = run_cli(capsys, *base_args, "--apply", *confirm)
     assert blocked_code == 2 and blocked["report"]["aborted"].startswith("live session guard")
-    assert not (tmp_path / "backup").exists()
-    code, payload = run_cli(capsys, *base_args, *branches, "--apply", "--confirmed-closed", "--window-seconds", "0")
+    assert not (cold_root / "backup").exists()
+    assert log.read_bytes() == b""
+    code, payload = run_cli(capsys, *base_args, "--apply", *confirm, "--window-seconds", "0")
     assert code == 0 and payload["report"]["aborted"] is None
     assert sorted(payload["report"]["deleted"]) == sorted(entry["ref"] for entry in entries)
     assert Path(payload["plan"]["bundle"]).is_file()
+    manifest = json.loads(Path(payload["plan"]["manifest"]).read_text(encoding="utf-8"))
+    assert manifest["live_session_guard"]["confirmation"]["by"] == "the repository owner"
+    assert manifest["live_session_guard"]["confirmation"]["repo"] == str(gp._absolute(repo))
+    assert manifest["approval"]["plan_sha256"] == digest
+    lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert [(line["phase"], line["status"]) for line in lines] == [
+        ("attempt", "unknown"),
+        ("result", "ok"),
+        ("attempt", "unknown"),
+        ("result", "ok"),
+    ]
+    assert {line["plan_item_id"] for line in lines} == {"i0", "i1"}
 
 
 def test_cli_orphans_unpublished_and_guard(repo: Path, capsys):
@@ -1010,7 +1227,8 @@ def test_cli_orphans_unpublished_and_guard(repo: Path, capsys):
     assert code == 0 and [item["name"] for item in found] == ["orphan-dangling"]
     code, report = run_cli(capsys, "unpublished", "--repo", str(repo))
     assert code == 0 and report["stashes"] == []
-    code, verdict = run_cli(capsys, "guard", "--repo", str(repo), "--confirmed-closed", "--window-seconds", "0")
+    confirm = ["--confirmed-closed", str(repo), "--confirmed-by", "the repository owner", "--window-seconds", "0"]
+    code, verdict = run_cli(capsys, "guard", "--repo", str(repo), *confirm)
     assert code == 0 and verdict["blocked"] is False
 
 
@@ -1024,7 +1242,7 @@ def backdate_git_files(repo: Path, seconds: float = 10_000) -> None:
             os.utime(path, (stamp, stamp))
 
 
-def test_default_guard_window_allows_the_documented_sequence(tmp_path: Path, monkeypatch, capsys):
+def test_default_guard_window_allows_the_documented_sequence(tmp_path: Path, cold_root: Path, monkeypatch, capsys):
     origin = tmp_path / "origin.git"
     origin.mkdir()
     git(origin, "init", "-q", "--bare", "-b", "main")
@@ -1036,19 +1254,585 @@ def test_default_guard_window_allows_the_documented_sequence(tmp_path: Path, mon
     monkeypatch.setattr(gp, "gh_pr_lookup", FakeGh())
     assert git(work, "--no-optional-locks", "status", "--porcelain") == ""
     git(work, "fetch", "-q", "--all")
-    branches = [arg for entry in entries for arg in ("--branch", entry["branch"])]
-    code, payload = run_cli(
-        capsys,
-        "delete",
-        "--repo",
-        str(work),
-        "--base",
-        "origin/main",
-        "--backup-dir",
-        str(tmp_path / "backup"),
-        *branches,
-        "--apply",
-        "--confirmed-closed",
-    )
+    plan_file = tmp_path / "plan.json"
+    digest = write_plan(plan_file, local_plan_items(entries))
+    log = make_log(tmp_path)
+    args = delete_args(work, cold_root, plan_file, digest, log, "--apply")
+    args[args.index("main")] = "origin/main"
+    code, payload = run_cli(capsys, *args, "--confirmed-closed", str(work), "--confirmed-by", "the repository owner")
     assert code == 0 and payload["report"]["aborted"] is None
     assert sorted(payload["report"]["deleted"]) == sorted(entry["ref"] for entry in entries)
+
+
+def deletion_plan(repo: Path, cold_root: Path, count: int = 2, **kwargs: Any):
+    entries = build_safe_branches(repo, count)
+    plan = gp.plan_branch_deletion(
+        repo,
+        entries,
+        cold_root / "backup",
+        stamp="20260101T000000Z",
+        cold_storage_root=cold_root,
+        approval=approval_for(entries),
+        **kwargs,
+    )
+    return entries, plan
+
+
+def quiet_guard(_repo):
+    return {"blocked": False, "reasons": []}
+
+
+@pytest.mark.parametrize(
+    "failing",
+    [("bundle", "create"), ("bundle", "verify"), ("bundle", "list-heads")],
+    ids=["create", "verify", "list-heads"],
+)
+def test_no_deletion_without_a_verified_bundle(repo: Path, cold_root: Path, failing: tuple[str, ...], journal):
+    entries, plan = deletion_plan(repo, cold_root)
+    recorder = Recorder(fail_prefix=failing)
+    report = gp.execute_deletion_plan(repo, plan, apply=True, guard=quiet_guard, git=recorder, journal=journal)
+    assert report["aborted"] and report["applied"] is False and report["deleted"] == []
+    assert recorder.index("update-ref", "-d") == -1
+    for entry in entries:
+        assert git(repo, "rev-parse", entry["ref"]) == entry["tip_oid"]
+
+
+def test_oid_moved_between_the_list_and_the_execution_aborts_without_deleting(repo: Path, cold_root: Path, journal):
+    entries, plan = deletion_plan(repo, cold_root)
+    moved = entries[0]
+    git(repo, "switch", "-q", moved["branch"])
+    new_tip = commit(repo, "moved-after-approval.txt")
+    git(repo, "switch", "-q", "main")
+    recorder = Recorder()
+    report = gp.execute_deletion_plan(repo, plan, apply=True, guard=quiet_guard, git=recorder, journal=journal)
+    assert report["aborted"] is not None and report["deleted"] == []
+    assert recorder.index("update-ref", "-d") == -1
+    assert git(repo, "rev-parse", moved["ref"]) == new_tip
+    assert git(repo, "rev-parse", entries[1]["ref"]) == entries[1]["tip_oid"]
+
+
+def test_remote_bundle_precedes_the_first_push(remote_pair, tmp_path: Path, journal):
+    _origin, work = remote_pair
+    entry = remote_entry(work)
+    cold = tmp_path / "cold"
+    cold.mkdir()
+    plan = gp.plan_branch_deletion(
+        work, [entry], cold / "backup", scope="remote", cold_storage_root=cold, approval=approval_for([entry])
+    )
+    recorder = Recorder()
+    report = gp.execute_deletion_plan(work, plan, apply=True, pr_lookup=FakeGh(), git=recorder, journal=journal)
+    assert report["aborted"] is None
+    fetch = recorder.index("fetch")
+    create = recorder.index("bundle", "create")
+    verify = recorder.index("bundle", "verify")
+    heads = recorder.index("bundle", "list-heads")
+    push = recorder.index("push")
+    assert 0 <= fetch < create < verify < heads < push
+    assert all(call[0] != "push" for call in recorder.calls[:heads])
+
+
+def test_open_pr_appearing_between_remote_batches_cancels_the_remaining_batches(remote_pair):
+    origin, work = remote_pair
+    for name in ("feature/remote-two", "feature/remote-three"):
+        git(work, "switch", "-q", "-c", name, "main")
+        commit(work, f"{name.split('/')[1]}.txt")
+        git(work, "switch", "-q", "main")
+        git(work, "merge", "-q", "--no-ff", "-m", f"merge {name}", name)
+        git(work, "push", "-q", "origin", "main", name)
+    entries = [
+        remote_entry(work, branch=name) for name in ("feature/remote-one", "feature/remote-two", "feature/remote-three")
+    ]
+    gh = FakeGh()
+    opened: list[bool] = []
+
+    def open_a_pr_after_the_first_push(args: tuple[str, ...]) -> None:
+        if args and args[0] == "push" and not opened:
+            opened.append(True)
+            gh.add(90, "feature/remote-two", "main", "OPEN", entries[1]["tip_oid"])
+
+    summary = gp.delete_remote_branches(
+        work, "origin", entries, pr_lookup=gh, batch_size=1, git=Recorder(before=open_a_pr_after_the_first_push)
+    )
+    assert summary["deleted"] == ["refs/heads/feature/remote-one"]
+    assert "feature/remote-two" in summary["halted"] and "open PR" in summary["halted"]
+    assert remote_head_names(origin) == {
+        "refs/heads/main",
+        "refs/heads/feature/remote-two",
+        "refs/heads/feature/remote-three",
+    }
+    assert summary["final_check"]["ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("sddl", "expected"),
+    [
+        ("O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", []),
+        ("O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;;0x1200a9;;;WD)", ["Everyone"]),
+        ("O:BAG:SYD:PAI(A;OICI;FRFX;;;BU)", ["Users"]),
+        ("O:BAG:SYD:PAI(A;OICIIO;GR;;;AU)", ["Authenticated Users"]),
+        (
+            "O:BAG:SYD:PAI(A;;FA;;;S-1-1-0)(A;;0x1200a9;;;S-1-5-32-545)(A;;GA;;;S-1-5-11)",
+            ["Authenticated Users", "Everyone", "Users"],
+        ),
+        ("O:BAG:SYD:PAI(A;;0x100000;;;WD)", []),
+        ("O:BAG:SYD:PAI(D;;FA;;;WD)(A;;FA;;;SY)", []),
+        ("O:BAG:SYD:PAI(A;;FA;;;SY)S:AI(AU;SAFA;FA;;;WD)", []),
+        ("O:BAG:SYD:P", []),
+    ],
+    ids=[
+        "protected",
+        "everyone-hex",
+        "users-read-execute",
+        "inherit-only",
+        "all-three",
+        "synchronize-only",
+        "deny",
+        "sacl-ignored",
+        "empty",
+    ],
+)
+def test_sddl_read_grants_flags_only_broad_principals_with_read_rights(sddl: str, expected: list[str]):
+    assert gp.sddl_read_grants(sddl) == expected
+
+
+@pytest.mark.parametrize("sddl", ["", "O:BAG:SY", "O:BAG:SYD:PAI(A;;FA)", "O:BAG:SYD:PAI(A;;FA;;;SY)garbage"])
+def test_sddl_that_cannot_be_parsed_is_inconclusive(sddl: str):
+    assert gp.sddl_read_grants(sddl) is None
+
+
+def verify_cold(root: Path | None, **kwargs: Any) -> dict[str, Any]:
+    return gp.verify_cold_storage(root, **kwargs)
+
+
+def test_cold_storage_must_be_configured_and_exist(tmp_path: Path):
+    unset = verify_cold(None)
+    assert unset["ok"] is False and unset["reason"].startswith("cold-storage-unverified")
+    missing = verify_cold(tmp_path / "absent")
+    assert missing["ok"] is False and "does not exist" in missing["reason"]
+    assert not (tmp_path / "absent").exists()
+
+
+def test_cold_storage_outside_git_and_sync_with_a_protected_acl_is_verified(cold_root: Path):
+    result = verify_cold(cold_root)
+    assert result["ok"] is True and result["reason"] is None
+    assert {name: check["status"] for name, check in result["checks"].items()} == {
+        "exists": "pass",
+        "outside_git": "pass",
+        "outside_sync": "pass",
+        "access": "pass",
+    }
+
+
+def test_cold_storage_inside_the_repository_is_refused_before_any_bundle(repo: Path, tmp_path: Path):
+    inside = repo / "cold"
+    inside.mkdir()
+    entries = build_safe_branches(repo)
+    recorder = Recorder()
+    plan = gp.plan_branch_deletion(repo, entries, inside / "backup", cold_storage_root=inside, git=recorder)
+    assert plan["ok"] is False
+    assert any(error.startswith("cold-storage-unverified") and "target repository" in error for error in plan["errors"])
+    dry = gp.execute_deletion_plan(repo, plan, apply=False, git=recorder)
+    applied = gp.execute_deletion_plan(repo, plan, apply=True, guard=quiet_guard, git=recorder)
+    for report in (dry, applied):
+        assert "cold-storage-unverified" in report["aborted"]
+        assert report["applied"] is False
+    assert recorder.index("bundle") == -1 and recorder.index("update-ref") == -1
+    assert not (inside / "backup").exists()
+    for entry in entries:
+        assert git(repo, "rev-parse", entry["ref"]) == entry["tip_oid"]
+
+
+def test_cold_storage_inside_any_other_git_tree_is_refused(tmp_path: Path):
+    other = new_repo(tmp_path / "other-repo")
+    nested = other / "archive"
+    nested.mkdir()
+    assert "git tree" in verify_cold(nested)["reason"]
+    assert "git tree" in verify_cold(other)["reason"]
+
+
+def test_cold_storage_under_a_configured_sync_root_is_refused_before_any_bundle(repo: Path, tmp_path: Path):
+    sync = tmp_path / "sync-folder"
+    cold = sync / "cold"
+    cold.mkdir(parents=True)
+    entries = build_safe_branches(repo)
+    recorder = Recorder()
+    plan = gp.plan_branch_deletion(
+        repo, entries, cold / "backup", cold_storage_root=cold, sync_roots=[str(sync)], git=recorder
+    )
+    assert plan["ok"] is False
+    assert any("cold-storage-unverified" in error and "sync root" in error for error in plan["errors"])
+    report = gp.execute_deletion_plan(repo, plan, apply=True, guard=quiet_guard, git=recorder)
+    assert "cold-storage-unverified" in report["aborted"]
+    assert recorder.index("bundle") == -1
+    assert not (cold / "backup").exists()
+
+
+@pytest.mark.parametrize("name", ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"])
+def test_cold_storage_under_a_onedrive_environment_root_is_refused(tmp_path: Path, name: str):
+    sync = tmp_path / "personal-sync"
+    cold = sync / "cold"
+    cold.mkdir(parents=True)
+    result = verify_cold(cold, probes=quiet_probes(env={name: str(sync)}))
+    assert result["ok"] is False and result["checks"]["outside_sync"]["status"] == "fail"
+
+
+def test_cold_storage_under_a_registry_sync_root_is_refused(tmp_path: Path):
+    sync = tmp_path / "registry-sync"
+    cold = sync / "cold"
+    cold.mkdir(parents=True)
+    result = verify_cold(cold, probes=quiet_probes(registry_reader=lambda: [str(sync)]))
+    assert result["ok"] is False and result["checks"]["outside_sync"]["status"] == "fail"
+
+
+def test_cold_storage_is_unverified_when_the_sync_roots_cannot_be_listed(cold_root: Path):
+    def broken() -> list[str]:
+        raise PermissionError("denied")
+
+    result = verify_cold(cold_root, probes=quiet_probes(registry_reader=broken))
+    assert result["ok"] is False
+    assert result["checks"]["outside_sync"]["status"] == "inconclusive"
+    assert result["reason"].startswith("cold-storage-unverified")
+
+
+@pytest.mark.parametrize("principal", ["WD", "BU", "AU"])
+def test_cold_storage_with_a_broad_read_grant_is_refused(cold_root: Path, principal: str):
+    sddl = f"O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;{principal})"
+    result = verify_cold(cold_root, probes=quiet_probes(sddl_reader=lambda _path: sddl))
+    assert result["ok"] is False and result["checks"]["access"]["status"] == "fail"
+
+
+def test_cold_storage_is_unverified_when_the_acl_cannot_be_read(cold_root: Path):
+    unreadable = verify_cold(cold_root, probes=quiet_probes(sddl_reader=lambda _path: None))
+    garbled = verify_cold(cold_root, probes=quiet_probes(sddl_reader=lambda _path: "not an sddl"))
+    for result in (unreadable, garbled):
+        assert result["ok"] is False and result["checks"]["access"]["status"] == "inconclusive"
+
+
+@pytest.mark.parametrize(
+    ("mode", "status"),
+    [(0o700, "pass"), (0o750, "pass"), (0o755, "fail"), (0o770, "fail"), (0o707, "fail"), (None, "inconclusive")],
+)
+def test_posix_modes_must_grant_nothing_to_others(cold_root: Path, mode: int | None, status: str):
+    result = verify_cold(cold_root, probes=quiet_probes(windows=False, mode_reader=lambda _path: mode))
+    assert result["checks"]["access"]["status"] == status
+    assert result["ok"] is (status == "pass")
+
+
+def test_apply_reverifies_the_cold_storage_before_the_guard_and_the_bundle(repo: Path, cold_root: Path, journal):
+    _, plan = deletion_plan(repo, cold_root)
+    recorder = Recorder()
+    refused = {"ok": False, "reason": "cold-storage-unverified: changed since the plan", "root": str(cold_root)}
+    report = gp.execute_deletion_plan(
+        repo, plan, apply=True, guard=quiet_guard, git=recorder, cold_verifier=lambda: refused, journal=journal
+    )
+    assert report["aborted"] == refused["reason"]
+    assert [event["event"] for event in report["events"]] == ["cold-storage"]
+    assert recorder.index("bundle") == -1
+    passed = gp.execute_deletion_plan(
+        repo,
+        plan,
+        apply=True,
+        guard=quiet_guard,
+        git=Recorder(),
+        cold_verifier=lambda: gp.verify_cold_storage(cold_root),
+        journal=journal,
+    )
+    assert passed["aborted"] is None
+    assert [event["event"] for event in passed["events"]][:2] == ["cold-storage", "guard"]
+
+
+def test_a_plan_without_a_verification_or_with_a_bundle_outside_the_root_is_refused(
+    repo: Path, cold_root: Path, journal
+):
+    _, plan = deletion_plan(repo, cold_root)
+    stripped = {key: value for key, value in plan.items() if key != "cold_storage"}
+    assert "cold-storage-unverified" in gp.execute_deletion_plan(repo, stripped, apply=True)["aborted"]
+    elsewhere = dict(plan, bundle=str(cold_root.parent / "elsewhere.bundle"))
+    report = gp.execute_deletion_plan(repo, elsewhere, apply=True, guard=quiet_guard, journal=journal)
+    assert "outside the cold storage root" in report["aborted"]
+    assert not (cold_root.parent / "elsewhere.bundle").exists()
+
+
+def test_a_backup_directory_outside_the_cold_root_is_refused(repo: Path, cold_root: Path, tmp_path: Path):
+    entries = build_safe_branches(repo)
+    plan = gp.plan_branch_deletion(repo, entries, tmp_path / "elsewhere", cold_storage_root=cold_root)
+    assert plan["ok"] is False
+    assert any("outside the cold storage root" in error for error in plan["errors"])
+
+
+def test_archive_is_refused_when_the_cold_storage_is_unverified(repo: Path, tmp_path: Path):
+    worktrees = repo / ".claude" / "worktrees"
+    make_dangling_orphan(worktrees, "orphan-dangling")
+    orphan = next(item for item in gp.find_orphan_worktrees(repo) if item["name"] == "orphan-dangling")
+    inside = repo / "cold"
+    inside.mkdir()
+    sync = tmp_path / "sync-folder"
+    synced = sync / "cold"
+    synced.mkdir(parents=True)
+    elsewhere = tmp_path / "unrelated"
+    elsewhere.mkdir()
+    cold = tmp_path / "cold"
+    cold.mkdir()
+    cases = [
+        (inside / "zips", {"cold_storage_root": inside}),
+        (synced / "zips", {"cold_storage_root": synced, "sync_roots": [str(sync)]}),
+        (elsewhere / "zips", {"cold_storage_root": cold}),
+        (cold / "zips", {"cold_storage_root": None}),
+        (cold / "zips", {"cold_storage_root": cold, "probes": quiet_probes(sddl_reader=lambda _path: None)}),
+    ]
+    for destination, kwargs in cases:
+        for apply in (False, True):
+            record = gp.archive_orphan_worktree(orphan, destination, apply=apply, repo=repo, **kwargs)
+            assert record["refused"] and "cold-storage-unverified" in record["refused"]
+            assert record["applied"] is False and not destination.exists()
+
+
+def test_secret_patterns_come_from_denycore_json_and_every_entry_matches():
+    listed = json.loads((ROOT / "scripts" / "denycore.json").read_text(encoding="utf-8"))["secret_names"]
+    patterns = gp.load_secret_patterns()
+    assert list(patterns[: len(listed)]) == listed
+    assert set(patterns[len(listed) :]) <= set(gp.SECRET_NAME_FLOOR)
+    assert {name.casefold() for name in gp.SECRET_NAME_FLOOR} <= {name.casefold() for name in patterns}
+    for pattern in patterns:
+        sample = pattern.replace("*", "x").replace("\\", "/")
+        assert gp.is_secret_shaped(sample.rsplit("/", 1)[-1], patterns, sample), pattern
+
+
+def test_secret_matching_ignores_case_on_both_sides():
+    assert gp.is_secret_shaped("LOGIN DATA FOR ACCOUNT", ("Login Data*",))
+    assert gp.is_secret_shaped("cookies.sqlite", ("Cookies*",))
+    assert gp.is_secret_shaped("ID_RSA.PUB", ("id_rsa*",))
+    assert not gp.is_secret_shaped("readme.md", ("Login Data*", "*.pem"))
+
+
+@pytest.mark.parametrize(
+    "content",
+    [None, "not json", "[]", '{"secret_names": []}', '{"secret_names": [1]}', '{"secret_names": "x"}'],
+)
+def test_secret_patterns_fail_closed_when_the_list_is_unavailable(tmp_path: Path, content: str | None):
+    source = tmp_path / "denycore.json"
+    if content is not None:
+        source.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError):
+        gp.load_secret_patterns(source)
+
+
+def test_archive_falls_back_to_the_embedded_floor_when_the_secret_list_is_missing(
+    repo: Path, tmp_path: Path, monkeypatch
+):
+    worktrees = repo / ".claude" / "worktrees"
+    make_dangling_orphan(worktrees, "orphan-dangling")
+    orphan = next(item for item in gp.find_orphan_worktrees(repo) if item["name"] == "orphan-dangling")
+    cold = tmp_path / "cold"
+    cold.mkdir()
+    monkeypatch.setattr(gp, "DENYCORE_PATH", tmp_path / "absent.json")
+    record = gp.archive_orphan_worktree(orphan, cold / "zips", apply=True, cold_storage_root=cold)
+    assert record["verified"] is True and record["secret_patterns_source"] == "embedded-floor"
+    assert sorted(record["excluded_secret_shaped"]) == [".env", "server.pem"]
+    with zipfile.ZipFile(record["archive"]) as bundle:
+        assert not any(name.endswith((".env", ".pem")) for name in bundle.namelist())
+
+
+def test_archive_never_copies_any_denycore_secret_shape_and_reports_the_count(repo: Path, tmp_path: Path):
+    patterns = gp.load_secret_patterns()
+    worktrees = repo / ".claude" / "worktrees"
+    orphan_dir = worktrees / "orphan-secrets"
+    orphan_dir.mkdir(parents=True)
+    (orphan_dir / ".git").write_text("gitdir: /nonexistent/metadata/worktrees/gone\n", encoding="utf-8")
+    (orphan_dir / "keep.txt").write_text("keep", encoding="utf-8")
+    secret_directories = [name for name in (".ssh", ".aws", ".gnupg") if name in patterns]
+    assert secret_directories
+    expected: set[str] = set()
+    for name in secret_directories:
+        (orphan_dir / name).mkdir()
+        (orphan_dir / name / "config").write_text("placeholder", encoding="utf-8")
+        expected.add(f"{name}/")
+    for pattern in patterns:
+        if pattern in secret_directories:
+            continue
+        sample = pattern.replace("*", "x").replace("\\", "/")
+        target = orphan_dir / sample
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("placeholder", encoding="utf-8")
+        expected.add(sample)
+    orphan = next(item for item in gp.find_orphan_worktrees(repo) if item["name"] == "orphan-secrets")
+    assert sorted(orphan["secret_shaped"]) == sorted(expected)
+    assert orphan["secret_shaped_count"] == len(expected)
+    cold = tmp_path / "cold"
+    cold.mkdir()
+    record = gp.archive_orphan_worktree(orphan, cold / "zips", apply=True, cold_storage_root=cold)
+    assert record["verified"] is True and record["refused"] is None
+    assert record["excluded_secret_count"] == len(expected)
+    assert sorted(record["excluded_secret_shaped"]) == sorted(expected)
+    with zipfile.ZipFile(record["archive"]) as bundle:
+        names = bundle.namelist()
+    assert sorted(names) == [".git", "keep.txt"]
+    assert record["cold_storage"]["ok"] is True
+    assert json.loads(Path(record["manifest"]).read_text(encoding="utf-8"))["cold_storage"]["ok"] is True
+
+
+def amended_branch(repo: Path) -> FakeGh:
+    git(repo, "switch", "-q", "-c", "feature/amended")
+    commit(repo, "am1.txt")
+    old_tip = commit(repo, "am2.txt")
+    merge = squash_into_main(repo, "feature/amended")
+    git(repo, "switch", "-q", "feature/amended")
+    git(repo, "commit", "-q", "--amend", "-m", "reworded")
+    git(repo, "switch", "-q", "main")
+    gh = FakeGh()
+    gh.add(60, "feature/amended", "main", "MERGED", old_tip, merge)
+    return gh
+
+
+def test_scratch_clone_lives_under_the_chosen_root_and_is_removed(repo: Path, tmp_path: Path):
+    scratch_root = tmp_path / "scratch"
+    scratch_root.mkdir()
+    seen: list[str] = []
+
+    def spy(where, *args, **kwargs):
+        if args and args[0] == "clone":
+            seen.append(str(where))
+        return gp.run_git(where, *args, **kwargs)
+
+    policy = gp.ScratchPolicy(root=scratch_root, probes=quiet_probes())
+    gh = amended_branch(repo)
+    result = classify(repo, "feature/amended", gh, git=spy, scratch=policy)
+    assert result["rule"] == 4
+    assert seen and all(Path(item).parent == scratch_root for item in seen)
+    assert list(scratch_root.iterdir()) == []
+
+
+@pytest.mark.parametrize("where", ["inside-repo", "inside-linked-worktree", "under-sync-root", "missing"])
+def test_scratch_clone_root_is_refused_inside_a_target_or_a_sync_root(repo: Path, tmp_path: Path, where: str):
+    sync = tmp_path / "sync-folder"
+    linked = tmp_path / "linked"
+    git(repo, "worktree", "add", "-q", "-b", "feature/linked", str(linked))
+    chosen = {
+        "inside-repo": repo / "scratch",
+        "inside-linked-worktree": linked / "scratch",
+        "under-sync-root": sync / "scratch",
+        "missing": tmp_path / "absent",
+    }[where]
+    if where != "missing":
+        chosen.mkdir(parents=True)
+    policy = gp.ScratchPolicy(root=chosen, sync_roots=(str(sync),), probes=quiet_probes())
+    base, reason = gp.resolve_scratch_root(repo, policy)
+    assert base is None and reason
+    with gp.isolated_clone(repo, scratch=policy) as clone:
+        assert clone is None
+    if chosen.exists():
+        assert list(chosen.iterdir()) == []
+
+
+def test_scratch_clone_refusal_makes_the_squash_proof_inconclusive(repo: Path, tmp_path: Path):
+    gh = amended_branch(repo)
+    inside = repo / "scratch"
+    inside.mkdir()
+    result = classify(repo, "feature/amended", gh, scratch=gp.ScratchPolicy(root=inside, probes=quiet_probes()))
+    assert result["status"] == "pending" and "inconclusive" in result["reason"]
+
+
+def test_default_scratch_location_under_a_sync_root_is_refused(repo: Path, tmp_path: Path, monkeypatch):
+    sync = tmp_path / "temp-in-sync"
+    sync.mkdir()
+    monkeypatch.setattr(gp.tempfile, "gettempdir", lambda: str(sync))
+    policy = gp.ScratchPolicy(sync_roots=(str(sync),), probes=quiet_probes())
+    base, reason = gp.resolve_scratch_root(repo, policy)
+    assert base is None and "sync root" in reason
+
+
+def test_cli_scratch_clone_root_is_validated_before_any_classification(repo: Path, tmp_path: Path, capsys, monkeypatch):
+    monkeypatch.setattr(gp, "gh_pr_lookup", FakeGh())
+    inside = repo / "scratch"
+    inside.mkdir()
+    code = gp.main(["classify", "--repo", str(repo), "--base", "main", "--scratch-clone-root", str(inside)])
+    captured = capsys.readouterr()
+    assert code == 2 and captured.out == "" and "scratch clone location refused" in captured.err
+    outside = tmp_path / "scratch"
+    outside.mkdir()
+    code = gp.main(["classify", "--repo", str(repo), "--base", "main", "--scratch-clone-root", str(outside)])
+    assert code == 0 and json.loads(capsys.readouterr().out)
+
+
+def test_cli_refuses_an_unverified_cold_storage_root_on_dry_run_and_apply(
+    repo: Path, tmp_path: Path, capsys, monkeypatch
+):
+    monkeypatch.setattr(gp, "gh_pr_lookup", FakeGh())
+    entries = build_safe_branches(repo)
+    inside = repo / "cold"
+    inside.mkdir()
+    plan_file = tmp_path / "plan.json"
+    digest = write_plan(plan_file, local_plan_items(entries))
+    log = make_log(tmp_path)
+    confirm = ["--confirmed-closed", str(repo), "--confirmed-by", "the repository owner"]
+    for extra in ([], ["--apply", *confirm, "--window-seconds", "0"]):
+        args = delete_args(repo, inside, plan_file, digest, log, *extra)
+        args[args.index("--backup-dir") + 1] = str(inside / "backup")
+        code, payload = run_cli(capsys, *args)
+        assert code == 2 and payload["plan"]["ok"] is False
+        assert "cold-storage-unverified" in payload["report"]["aborted"]
+    assert not (inside / "backup").exists()
+    for entry in entries:
+        assert git(repo, "rev-parse", entry["ref"]) == entry["tip_oid"]
+
+
+def test_cli_archive_requires_a_verified_cold_storage_root(repo: Path, tmp_path: Path, capsys):
+    worktrees = repo / ".claude" / "worktrees"
+    make_dangling_orphan(worktrees, "orphan-dangling")
+    cold = tmp_path / "cold"
+    cold.mkdir()
+    base = ["archive", "--repo", str(repo), "--name", "orphan-dangling", "--dest", str(cold / "zips")]
+    code, record = run_cli(capsys, *base, "--cold-storage-root", str(cold), "--apply")
+    assert code == 0 and record["verified"] is True and record["refused"] is None
+    other = tmp_path / "other"
+    other.mkdir()
+    code, record = run_cli(capsys, *base, "--cold-storage-root", str(other), "--apply")
+    assert code == 2 and "cold-storage-unverified" in record["refused"]
+
+
+def squash_section() -> str:
+    return next(body for title, body in projects_sections().items() if title.startswith("Step 5b"))
+
+
+def test_projects_reference_documents_the_destructive_commands_and_manual_only_branch_delete():
+    text = PROJECTS_MD.read_text(encoding="utf-8")
+    squash = squash_section()
+    remote = next(body for title, body in projects_sections().items() if title.startswith("Step 5c"))
+    assert "git update-ref -d refs/heads/<name> <oid>" in squash
+    assert "manual" in squash and KEY_PHRASE in squash
+    assert "--force-with-lease=refs/heads/<branch>:<oid>" in remote
+    assert "git update-ref -d refs/heads/<name> <oid>" in remote
+    assert "git branch -D" not in remote and "step 5b" in remote
+    assert text.count("git branch -D") == squash.count("git branch -D")
+
+
+def test_projects_reference_rule_4_does_not_contradict_the_key_phrase():
+    squash = squash_section()
+    match = re.search(r"^4\. .*?(?=^Everything else)", squash, re.S | re.M)
+    assert match is not None
+    rule4 = match.group(0)
+    assert "merged PR" in rule4 and "pending" in rule4
+    assert "git branch -D" not in rule4
+    assert "update-ref -d" in squash[squash.index(KEY_PHRASE) :]
+
+
+def test_projects_reference_documents_the_accepted_simulation_writes_and_the_cold_storage_gate():
+    text = PROJECTS_MD.read_text(encoding="utf-8")
+    for required in (
+        "--scratch-clone-root",
+        "--cold-storage-root",
+        "--sync-root",
+        "cold-storage-unverified",
+        "denycore.json",
+        "FETCH_HEAD",
+        "report file",
+        "cloud_sync_roots",
+    ):
+        assert required in text, required
+
+
+def test_step_9_does_not_keep_a_second_copy_of_the_secret_list():
+    step9 = next(body for title, body in projects_sections().items() if title.startswith("Step 9"))
+    assert "denycore.json" in step9
+    for stale in ("`*.p12`", "`.env*`", "`credentials*`"):
+        assert stale not in step9

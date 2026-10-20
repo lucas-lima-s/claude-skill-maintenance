@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -29,10 +30,19 @@ LEVEL_NONE = 0
 LEVEL_REVIEW = 1
 LEVEL_STANDARD = 2
 LEVEL_ELEVATED = 3
+LONG_PATH_PREFIXES = ("\\\\?\\", "\\\\.\\")
+UNC_LONG_PREFIX = "\\\\?\\unc\\"
 
 
 def _normalize(path: Any) -> str:
-    return str(path).replace("/", "\\").rstrip("\\").casefold()
+    text = str(path).strip().replace("/", "\\")
+    lowered = text.casefold()
+    if lowered.startswith(UNC_LONG_PREFIX):
+        text = "\\\\" + text[len(UNC_LONG_PREFIX) :]
+    elif lowered.startswith(LONG_PATH_PREFIXES):
+        text = text[4:]
+    segments = [segment if segment in (".", "..") else segment.rstrip(". ") for segment in text.split("\\")]
+    return "\\".join(segments).rstrip("\\").casefold()
 
 
 def _related(left: Any, right: Any) -> bool:
@@ -71,7 +81,140 @@ def _field(entry: Any, key: str) -> Any:
 def _number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+COLLECTOR_FACTS = {
+    "uninstall": ("uninstall_entries_match",),
+    "services": ("services",),
+    "scheduled_tasks": ("scheduled_tasks",),
+    "shortcuts": ("shortcuts",),
+    "processes": ("running_processes",),
+    "appx": ("appx_family",),
+    "tool_paths": ("tool_paths",),
+    "references": ("registry_references", "config_references"),
+    "link": ("link_state",),
+}
+ALWAYS_REQUIRED_FACTS = (
+    "path",
+    "path_depth_ok",
+    "root_kind",
+    "windows_installer_dirs",
+    "public_windows_folder_list",
+    "parent_of_active_program",
+    "other_account",
+    "secret_shape",
+    "name_short_or_generic",
+)
+BOOLEAN_FACTS = (
+    "path_depth_ok",
+    "parent_of_active_program",
+    "other_account",
+    "secret_shape",
+    "name_short_or_generic",
+    "independence_proven",
+    "independent_proof",
+)
+TEXT_LIST_FACTS = (
+    "tool_paths",
+    "windows_installer_dirs",
+    "public_windows_folder_list",
+    "registry_references",
+    "config_references",
+)
+RECORD_LIST_FACTS = ("services", "scheduled_tasks", "shortcuts")
+UNINSTALL_FLAGS = ("exact", "name_prefix", "icon_or_command")
+
+
+def _is_list(value: Any) -> bool:
+    return isinstance(value, (list, tuple))
+
+
+def _is_text_item(value: Any) -> bool:
+    return isinstance(value, str)
+
+
+def _valid_uninstall(value: Any) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    if set(value) != set(UNINSTALL_FLAGS):
+        return False
+    return all(isinstance(value[flag], bool) for flag in UNINSTALL_FLAGS)
+
+
+def _valid_record_list(key: str, value: Any) -> bool:
+    if not _is_list(value) or not all(isinstance(item, Mapping) for item in value):
+        return False
+    if key == "services":
+        return all(
+            isinstance(item.get("kernel_driver", False), bool) and isinstance(item.get("start", ""), str)
+            for item in value
+        )
+    return all(item.get("target_exists") is None or isinstance(item.get("target_exists"), bool) for item in value)
+
+
+def _valid_fact(key: str, value: Any) -> bool:
+    if key == "uninstall_entries_match":
+        return _valid_uninstall(value)
+    if key in RECORD_LIST_FACTS:
+        return _valid_record_list(key, value)
+    if key == "running_processes":
+        return _is_list(value) and all(isinstance(item, (str, Mapping)) for item in value)
+    if key in TEXT_LIST_FACTS:
+        return _is_list(value) and all(_is_text_item(item) for item in value)
+    if key in BOOLEAN_FACTS:
+        return isinstance(value, bool)
+    if key == "path":
+        return value is None or isinstance(value, str)
+    if key == "root_kind":
+        return isinstance(value, str)
+    if key in ("appx_family", "link_state"):
+        return isinstance(value, str)
+    return True
+
+
+OPTIONAL_FACTS = (
+    "path_access",
+    "collector_status",
+    "independence_proven",
+    "independent_proof",
+    "age_days",
+    "allowed_age",
+    "last_write_sentinel",
+    "stale_owner_days",
+)
+KNOWN_FACTS = frozenset(
+    (*ALWAYS_REQUIRED_FACTS, *(key for keys in COLLECTOR_FACTS.values() for key in keys), *OPTIONAL_FACTS)
+)
+
+
+def invalid_facts(facts: Mapping[str, Any]) -> list[str]:
+    invalid: list[str] = []
+    for key in sorted(str(item) for item in facts if item not in KNOWN_FACTS):
+        _add(invalid, key)
+    status = facts.get("collector_status")
+    for key in ALWAYS_REQUIRED_FACTS:
+        if key not in facts or not _valid_fact(key, facts[key]):
+            _add(invalid, key)
+    if isinstance(status, Mapping):
+        for collector, keys in COLLECTOR_FACTS.items():
+            if status.get(collector) != "ok":
+                continue
+            for key in keys:
+                if key not in facts or not _valid_fact(key, facts[key]):
+                    _add(invalid, key)
+    for key in ("independence_proven", "independent_proof"):
+        if key in facts and not _valid_fact(key, facts[key]):
+            _add(invalid, key)
+    for key in ("age_days", "last_write_sentinel"):
+        value = facts.get(key)
+        if value is not None and _number(value) is None:
+            _add(invalid, key)
+    for key in ("allowed_age", "stale_owner_days"):
+        if key in facts and facts[key] is not None and _number(facts[key]) is None:
+            _add(invalid, key)
+    return invalid
 
 
 def _result(verdict: str, level: int, signals: list[str], vetoes: list[str]) -> dict[str, Any]:
@@ -177,7 +320,7 @@ def _collect_age(
 ) -> tuple[float | None, float]:
     age = _number(facts.get("age_days"))
     allowed = _number(facts.get("allowed_age"))
-    allowed = DEFAULT_ALLOWED_AGE_DAYS if allowed is None else allowed
+    allowed = DEFAULT_ALLOWED_AGE_DAYS if allowed is None else max(allowed, DEFAULT_ALLOWED_AGE_DAYS)
     if age is None:
         _add(doubts, "age_unknown")
     elif age < allowed:
@@ -204,19 +347,26 @@ def _collect_scope(facts: Mapping[str, Any], doubts: list[str], downgrades: list
 
 
 def classify_residue(folder_facts: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(folder_facts, Mapping):
+        return _result("unknown", LEVEL_NONE, ["invalid_fact:facts"], [])
     facts = dict(folder_facts)
     signals: list[str] = []
     vetoes: list[str] = []
     doubts: list[str] = []
     downgrades: list[str] = []
 
-    access = facts.get("path_access", "present")
-    if access not in PATH_ACCESS_STATES:
+    access = facts.get("path_access")
+    if not isinstance(access, str) or access not in PATH_ACCESS_STATES:
         return _result("unknown", LEVEL_NONE, ["invalid_fact:path_access"], [])
     if access == "denied":
         return _result("unknown", LEVEL_NONE, ["access_denied"], [])
     if access == "absent":
         return _result("keep", LEVEL_NONE, ["path_absent"], [])
+
+    for key in invalid_facts(facts):
+        _add(doubts, f"invalid_fact:{key}")
+    if not isinstance(facts.get("collector_status"), Mapping):
+        _add(doubts, "invalid_fact:collector_status")
 
     _collect_uninstall(facts, signals, vetoes, downgrades)
     _collect_services(facts, vetoes)

@@ -33,6 +33,8 @@ def facts(**overrides: Any) -> dict[str, Any]:
         "scheduled_tasks": [],
         "shortcuts": [],
         "running_processes": [],
+        "registry_references": [],
+        "config_references": [],
         "appx_family": "none",
         "tool_paths": [],
         "windows_installer_dirs": [],
@@ -151,14 +153,18 @@ def test_nested_folder_is_not_candidate():
 
 
 def test_name_prefix_only_downgrades_to_review():
-    result = owner.classify_residue(facts(uninstall_entries_match={"name_prefix": True}))
+    result = owner.classify_residue(
+        facts(uninstall_entries_match={"exact": False, "name_prefix": True, "icon_or_command": False})
+    )
     assert result["verdict"] == "review"
     assert result["level"] == 1
     assert result["vetoes"] == []
 
 
 def test_name_prefix_does_not_soften_an_exact_match():
-    result = owner.classify_residue(facts(uninstall_entries_match={"name_prefix": True, "exact": True}))
+    result = owner.classify_residue(
+        facts(uninstall_entries_match={"exact": True, "name_prefix": True, "icon_or_command": False})
+    )
     assert result["verdict"] == "keep"
 
 

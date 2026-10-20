@@ -1,6 +1,10 @@
 $script:DenyCorePath = Join-Path $PSScriptRoot 'denycore.json'
 $script:DenyCoreCache = $null
 $script:DenyCoreCacheKey = $null
+$script:DenyCoreBuiltUtc = $null
+$script:DenyCoreTtlSeconds = 300
+$script:DenyClock = { [datetime]::UtcNow }
+$script:DescendantMatcherProvider = $null
 $script:Backslash = [char[]]@('\')
 $script:ProbeSyntaxPattern = '[\x00-\x1f*?"<>|]'
 $script:ReservedDeviceNamePattern = '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$'
@@ -17,8 +21,65 @@ $script:DenyFloorEntries = @(
     @{ id = 'system-root'; path = '%SystemRoot%'; scope = 'tree' },
     @{ id = 'profile-root'; path = '%USERPROFILE%'; scope = 'root' }
 )
+$script:ProfileListProvider = {
+    $listKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    foreach ($child in @(Get-ChildItem -LiteralPath $listKey -ErrorAction Stop)) {
+        [pscustomobject]@{ Sid = $child.PSChildName; ImagePath = [string]$child.GetValue('ProfileImagePath') }
+    }
+}
+$script:CurrentSidProvider = { [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+$script:TreeEntryProvider = {
+    param($ProbeDirectory)
+    (New-Object System.IO.DirectoryInfo -ArgumentList $ProbeDirectory).GetFileSystemInfos()
+}
 $script:DenyFloorSecretNames = @(
-    '.ssh', '.aws', 'Login Data*', 'Cookies*', '.env', '.env.*', '*.pem', '*.key', '*.p12', 'credentials*'
+    '.ssh',
+    '.aws',
+    '.gnupg',
+    '.kube',
+    '.azure',
+    '.netrc',
+    '.npmrc',
+    '.pypirc',
+    '.pgpass',
+    '.git-credentials',
+    '.vault-token',
+    '.docker\config.json',
+    '.my.cnf',
+    'hosts.yml',
+    '.credentials*',
+    'credentials*',
+    'credentials.env*',
+    'credentials.json',
+    'Login Data',
+    'Login Data*',
+    'Cookies',
+    'Cookies*',
+    '.env',
+    '.env.*',
+    '*.pem',
+    '*.key',
+    '*.ppk',
+    '*.p8',
+    '*.p12',
+    '*.pfx',
+    '*.jks',
+    '*.keystore',
+    '*.kdbx',
+    '*.token',
+    '*.tfvars',
+    'terraform.tfvars',
+    '*.ovpn',
+    'id_rsa',
+    'id_rsa*',
+    'id_dsa*',
+    'id_ecdsa*',
+    'id_ed25519',
+    'id_ed25519*',
+    'secrets.json',
+    'secrets.*.json',
+    'service-account*.json',
+    'wallet.dat'
 )
 
 if ($env:OS -eq 'Windows_NT' -and -not ('DenyNative' -as [type])) {
@@ -84,6 +145,192 @@ public static class DenyNative {
     if (tag == 0x80000017 || tag == 0x80000013) { return 0; }
     return 1;
   }
+}
+'@
+}
+
+if ($env:OS -eq 'Windows_NT' -and -not ('FsSafe' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class FsSafe {
+  public static Action<string> OnDescend;
+  public static Action<string> BeforeSeal;
+  public static bool ShareDeleteForTests;
+
+  const uint DELETE_ACCESS = 0x00010000;
+  const uint READ_ATTRIBUTES = 0x00000080;
+  const uint SHARE_READ_WRITE = 3;
+  const uint SHARE_ALL = 7;
+  const uint OPEN_EXISTING = 3;
+  const uint BACKUP_AND_REPARSE = 0x02000000 | 0x00200000;
+  const uint ATTR_DIRECTORY = 0x10;
+  const uint ATTR_REPARSE = 0x400;
+
+  [StructLayout(LayoutKind.Sequential)]
+  struct HandleInfo {
+    public uint Attributes;
+    public uint C1, C2, A1, A2, W1, W2;
+    public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+  }
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder buffer, uint size, uint flags);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetFileInformationByHandle(SafeFileHandle handle, out HandleInfo info);
+  [DllImport("kernel32.dll", EntryPoint = "SetFileInformationByHandle", SetLastError = true)]
+  static extern bool SetDispositionEx(SafeFileHandle handle, int infoClass, ref uint info, uint size);
+  [DllImport("kernel32.dll", EntryPoint = "SetFileInformationByHandle", SetLastError = true)]
+  static extern bool SetDispositionClassic(SafeFileHandle handle, int infoClass, ref byte info, uint size);
+
+  static string Plain(string value) {
+    if (value.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) { return @"\\" + value.Substring(8); }
+    if (value.StartsWith(@"\\?\", StringComparison.Ordinal)) { return value.Substring(4); }
+    return value;
+  }
+
+  static string FinalPath(SafeFileHandle handle) {
+    StringBuilder buffer = new StringBuilder(1024);
+    uint length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 0);
+    if (length == 0) { return null; }
+    if (length >= buffer.Capacity) {
+      buffer = new StringBuilder((int)length + 1);
+      length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 0);
+      if (length == 0) { return null; }
+    }
+    return Plain(buffer.ToString());
+  }
+
+  static SafeFileHandle Open(string path, uint access, uint share) {
+    return CreateFileW(path, access, share, IntPtr.Zero, OPEN_EXISTING, BACKUP_AND_REPARSE, IntPtr.Zero);
+  }
+
+  public static string CanonicalPath(string probePath) {
+    using (SafeFileHandle handle = Open(probePath, READ_ATTRIBUTES, SHARE_ALL)) {
+      if (handle.IsInvalid) { return null; }
+      return FinalPath(handle);
+    }
+  }
+
+  static bool MarkDelete(SafeFileHandle handle, out int error) {
+    uint flags = 0x13;
+    error = 0;
+    if (SetDispositionEx(handle, 21, ref flags, 4)) { return true; }
+    error = Marshal.GetLastWin32Error();
+    if (error == 87 || error == 1) {
+      flags = 0x11;
+      if (SetDispositionEx(handle, 21, ref flags, 4)) { return true; }
+      error = Marshal.GetLastWin32Error();
+    }
+    if (error == 87 || error == 1) {
+      byte one = 1;
+      if (SetDispositionClassic(handle, 4, ref one, 1)) { return true; }
+      error = Marshal.GetLastWin32Error();
+    }
+    return false;
+  }
+
+  static bool SameName(string left, string right) {
+    return left != null && right != null && string.Equals(left, right, StringComparison.Ordinal);
+  }
+
+  static bool Abort(FsDeleteOutcome outcome, string reason) {
+    if (outcome.Abort == null) { outcome.Abort = reason; }
+    return false;
+  }
+
+  static bool DeleteLeaf(string path, string expected, FsDeleteOutcome outcome) {
+    using (SafeFileHandle handle = Open(path, DELETE_ACCESS | READ_ATTRIBUTES, SHARE_ALL)) {
+      if (handle.IsInvalid) { return Abort(outcome, "win32:" + Marshal.GetLastWin32Error()); }
+      if (!SameName(FinalPath(handle), expected)) { return Abort(outcome, "tree-changed"); }
+      HandleInfo info;
+      if (!GetFileInformationByHandle(handle, out info)) { return Abort(outcome, "win32:" + Marshal.GetLastWin32Error()); }
+      bool link = (info.Attributes & ATTR_REPARSE) != 0;
+      if ((info.Attributes & ATTR_DIRECTORY) != 0 && !link) { return Abort(outcome, "tree-changed"); }
+      int error;
+      if (!MarkDelete(handle, out error)) { return Abort(outcome, "win32:" + error); }
+      if (link) { outcome.Links++; } else { outcome.Files++; }
+      return true;
+    }
+  }
+
+  static bool WalkDirectory(string path, string expected, FsDeleteOutcome outcome, bool emptyOnly) {
+    using (SafeFileHandle handle = Open(path, DELETE_ACCESS | READ_ATTRIBUTES, ShareDeleteForTests ? SHARE_ALL : SHARE_READ_WRITE)) {
+      if (handle.IsInvalid) { return Abort(outcome, "win32:" + Marshal.GetLastWin32Error()); }
+      string final = FinalPath(handle);
+      if (!SameName(final, expected)) { return Abort(outcome, "tree-changed"); }
+      HandleInfo info;
+      if (!GetFileInformationByHandle(handle, out info)) { return Abort(outcome, "win32:" + Marshal.GetLastWin32Error()); }
+      if ((info.Attributes & ATTR_DIRECTORY) == 0 || (info.Attributes & ATTR_REPARSE) != 0) { return Abort(outcome, "tree-changed"); }
+      FileSystemInfo[] children = new DirectoryInfo(path).GetFileSystemInfos();
+      if (emptyOnly && children.Length > 0) { return Abort(outcome, "not-empty"); }
+      string prefix = final.TrimEnd('\\') + "\\";
+      string probePrefix = path.TrimEnd('\\') + "\\";
+      foreach (FileSystemInfo child in children) {
+        string childPath = probePrefix + child.Name;
+        string childExpected = prefix + child.Name;
+        FileAttributes attributes = child.Attributes;
+        bool isLink = (attributes & FileAttributes.ReparsePoint) != 0;
+        bool isDirectory = (attributes & FileAttributes.Directory) != 0;
+        if (isDirectory && !isLink) {
+          Action<string> hook = OnDescend;
+          if (hook != null) { hook(childPath); }
+          if (!WalkDirectory(childPath, childExpected, outcome, false)) { return false; }
+        }
+        else if (!DeleteLeaf(childPath, childExpected, outcome)) { return false; }
+      }
+      Action<string> seal = BeforeSeal;
+      if (seal != null) { seal(path); }
+      string again = FinalPath(handle);
+      if (!SameName(again, final)) {
+        outcome.Moved = true;
+        outcome.MovedTo = again;
+        return Abort(outcome, "moved");
+      }
+      int error;
+      if (!MarkDelete(handle, out error)) { return Abort(outcome, error == 145 ? "not-empty" : "win32:" + error); }
+      outcome.Dirs++;
+      return true;
+    }
+  }
+
+  public static FsDeleteOutcome Delete(string probePath, string approvedPlain, bool emptyOnly) {
+    FsDeleteOutcome outcome = new FsDeleteOutcome();
+    try {
+      string expected = approvedPlain;
+      if (expected == null) { expected = CanonicalPath(probePath); }
+      if (expected == null) { outcome.Abort = "canonical-unavailable"; return outcome; }
+      FileAttributes attributes = File.GetAttributes(probePath);
+      bool isLink = (attributes & FileAttributes.ReparsePoint) != 0;
+      bool isDirectory = (attributes & FileAttributes.Directory) != 0;
+      if (isLink || !isDirectory) {
+        if (emptyOnly) { outcome.Abort = "not-a-directory"; return outcome; }
+        outcome.Deleted = DeleteLeaf(probePath, expected, outcome);
+      }
+      else { outcome.Deleted = WalkDirectory(probePath, expected, outcome, emptyOnly); }
+    }
+    catch (Exception ex) {
+      outcome.Deleted = false;
+      if (outcome.Abort == null) { outcome.Abort = "error:" + ex.GetType().Name; }
+    }
+    return outcome;
+  }
+}
+
+public sealed class FsDeleteOutcome {
+  public bool Deleted;
+  public bool Moved;
+  public string MovedTo;
+  public string Abort;
+  public int Files;
+  public int Links;
+  public int Dirs;
 }
 '@
 }
@@ -184,6 +431,25 @@ function Resolve-DenyLongPath {
     return [DenyNative]::LongPath($Path)
 }
 
+function Get-CanonicalPath {
+    param([string]$Path)
+    $normalized = ConvertTo-DenyPath -Path $Path
+    if (-not $normalized.Ok) { return [pscustomobject]@{ Ok = $false; Reason = $normalized.Reason; Path = $null } }
+    if ($env:OS -ne 'Windows_NT') { return [pscustomobject]@{ Ok = $true; Reason = $null; Path = $normalized.Path } }
+    $probe = ConvertTo-ProbePath -Path $normalized.Path
+    $final = $null
+    if ($null -ne $probe) { $final = [FsSafe]::CanonicalPath($probe) }
+    if ([string]::IsNullOrEmpty($final)) { return [pscustomobject]@{ Ok = $false; Reason = 'canonical-unavailable'; Path = $null } }
+    [pscustomobject]@{ Ok = $true; Reason = $null; Path = $final }
+}
+
+function Get-DescendantMatchers {
+    if ($null -eq $script:DescendantMatcherProvider) { return @() }
+    $found = & $script:DescendantMatcherProvider
+    if ($null -eq $found) { return @() }
+    @($found)
+}
+
 function New-DenyCoreFailure {
     param([string]$Reason)
     [pscustomobject]@{
@@ -191,14 +457,20 @@ function New-DenyCoreFailure {
         Reason         = $Reason
         Entries        = @()
         SecretNames    = @()
+        SecretParts    = @()
+        AllowUnc       = @()
         ProfilesDir    = $null
         OwnProfileName = $null
     }
 }
 
 function Reset-DenyCore {
+    [CmdletBinding()]
+    param([switch]$Refresh)
     $script:DenyCoreCache = $null
     $script:DenyCoreCacheKey = $null
+    $script:DenyCoreBuiltUtc = $null
+    if ($Refresh) { return Get-DenyCore -Refresh }
 }
 
 function Build-DenyCore {
@@ -246,43 +518,72 @@ function Build-DenyCore {
     }
     if ($env:OS -eq 'Windows_NT') {
         try {
-            $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-            $listKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
-            foreach ($child in Get-ChildItem -LiteralPath $listKey -ErrorAction Stop) {
-                if ($child.PSChildName -eq $sid) { continue }
-                $imagePath = $child.GetValue('ProfileImagePath')
-                if (-not $imagePath) { continue }
-                $expanded = Expand-DenyPlaceholder -Value ([string]$imagePath)
-                if ($null -eq $expanded) { continue }
+            $sid = [string](& $script:CurrentSidProvider)
+            $children = @(& $script:ProfileListProvider)
+            if ($children.Count -eq 0 -or [string]::IsNullOrEmpty($sid)) { return New-DenyCoreFailure -Reason 'denycore-incomplete' }
+            foreach ($child in $children) {
+                if ([string]$child.Sid -eq $sid) { continue }
+                $imagePath = [string]$child.ImagePath
+                if ([string]::IsNullOrWhiteSpace($imagePath)) { continue }
+                $expanded = Expand-DenyPlaceholder -Value $imagePath
+                if ($null -eq $expanded) { return New-DenyCoreFailure -Reason 'denycore-incomplete' }
                 $normalized = ConvertTo-DenyPath -Path $expanded
-                if (-not $normalized.Ok -or $normalized.IsRoot) { continue }
+                if (-not $normalized.Ok) { return New-DenyCoreFailure -Reason 'denycore-incomplete' }
+                if ($normalized.IsRoot) { continue }
                 $resolved = Resolve-DenyLongPath -Path $normalized.Path
                 if ($ownProfile -and $resolved.Equals($ownProfile, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
                 $entries.Add([pscustomobject]@{ Id = 'other-profile'; Path = $resolved; Scope = 'tree' })
             }
         }
-        catch { $null = $_ }
+        catch { return New-DenyCoreFailure -Reason 'denycore-incomplete' }
     }
     $secrets = New-Object 'System.Collections.Generic.List[string]'
+    $secretParts = New-Object 'System.Collections.Generic.List[string[]]'
     foreach ($name in (@($script:DenyFloorSecretNames) + @($json.secret_names))) {
-        if ($name -is [string] -and $name.Length -gt 0 -and -not $secrets.Contains($name)) { $secrets.Add($name) }
+        if ($name -is [string] -and $name.Length -gt 0 -and -not $secrets.Contains($name)) {
+            $secrets.Add($name)
+            $secretParts.Add([string[]]@($name.Split($script:Backslash, [System.StringSplitOptions]::RemoveEmptyEntries)))
+        }
+    }
+    $allowUnc = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($candidate in @($json.allow_unc)) {
+        if ($candidate -isnot [string]) { continue }
+        $normalizedUnc = ConvertTo-DenyPath -Path $candidate
+        if (-not $normalizedUnc.Ok -or $normalizedUnc.Base -notmatch '^\\\\[^\\]+\\[^\\]+$') { continue }
+        $allowUnc.Add($normalizedUnc.Path)
     }
     [pscustomobject]@{
         Valid          = $true
         Reason         = $null
         Entries        = $entries.ToArray()
         SecretNames    = $secrets.ToArray()
+        SecretParts    = $secretParts.ToArray()
+        AllowUnc       = $allowUnc.ToArray()
         ProfilesDir    = $profilesDir
         OwnProfileName = $ownName
     }
 }
 
 function Get-DenyCore {
+    [CmdletBinding()]
+    param([switch]$Refresh)
     $key = $script:DenyCorePath
-    if ($null -ne $script:DenyCoreCache -and $script:DenyCoreCacheKey -eq $key) { return $script:DenyCoreCache }
+    $now = [datetime](& $script:DenyClock)
+    if (-not $Refresh -and $null -ne $script:DenyCoreCache -and $script:DenyCoreCacheKey -eq $key -and $null -ne $script:DenyCoreBuiltUtc) {
+        $age = ($now - $script:DenyCoreBuiltUtc).TotalSeconds
+        if ($age -ge 0 -and $age -lt $script:DenyCoreTtlSeconds) { return $script:DenyCoreCache }
+    }
     $core = Build-DenyCore -JsonPath $key
-    $script:DenyCoreCache = $core
-    $script:DenyCoreCacheKey = $key
+    if ($core.Valid) {
+        $script:DenyCoreCache = $core
+        $script:DenyCoreCacheKey = $key
+        $script:DenyCoreBuiltUtc = $now
+    }
+    else {
+        $script:DenyCoreCache = $null
+        $script:DenyCoreCacheKey = $null
+        $script:DenyCoreBuiltUtc = $null
+    }
     return $core
 }
 
@@ -291,61 +592,107 @@ function New-DenyResult {
     [pscustomobject]@{ Denied = $Denied; Reason = $Reason; Path = $Path }
 }
 
+function Test-SecretShape {
+    param([string[]]$Segments, $SecretParts, [switch]$TailOnly)
+    $count = @($Segments).Count
+    foreach ($parts in $SecretParts) {
+        $width = @($parts).Count
+        if ($width -eq 0 -or $width -gt $count) { continue }
+        $first = if ($TailOnly) { $count - $width } else { 0 }
+        for ($i = $first; $i -le $count - $width; $i++) {
+            $match = $true
+            for ($j = 0; $j -lt $width; $j++) {
+                if (-not ($Segments[$i + $j] -like $parts[$j])) { $match = $false; break }
+            }
+            if ($match) { return $true }
+        }
+    }
+    return $false
+}
+
+function Test-UncAllowed {
+    param([string]$Path, $Core)
+    foreach ($allowed in @($Core.AllowUnc)) {
+        if (Test-PathBoundaryPrefix -Path $Path -Prefix $allowed) { return $true }
+    }
+    return $false
+}
+
+function New-DenyContext {
+    param($Core, [string[]]$ExtraDeny = @())
+    $entries = New-Object 'System.Collections.Generic.List[object]'
+    $entries.AddRange([object[]]@($Core.Entries))
+    foreach ($extra in @($ExtraDeny)) {
+        if ([string]::IsNullOrWhiteSpace($extra)) { continue }
+        $expandedExtra = Expand-DenyPlaceholder -Value $extra
+        $normalizedExtra = if ($null -ne $expandedExtra) { ConvertTo-DenyPath -Path $expandedExtra } else { $null }
+        if ($null -eq $normalizedExtra -or -not $normalizedExtra.Ok) { return $null }
+        $entries.Add([pscustomobject]@{
+                Id    = 'extra-deny'
+                Path  = (Resolve-DenyLongPath -Path $normalizedExtra.Path)
+                Scope = 'tree'
+            })
+    }
+    [pscustomobject]@{
+        Core    = $Core
+        Ordered = @($entries | Sort-Object { $_.Path.Length } -Descending)
+    }
+}
+
+function Get-DenyVerdict {
+    param($Context, $Normalized, [string]$Full, [switch]$Descendant)
+    $core = $Context.Core
+    $tail = $Full.Substring($Normalized.Base.Length)
+    $segments = @($tail.Split($script:Backslash, [System.StringSplitOptions]::RemoveEmptyEntries))
+    $ordered = @($Context.Ordered)
+
+    foreach ($entry in $ordered) {
+        $inside = Test-PathBoundaryPrefix -Path $Full -Prefix $entry.Path
+        if (-not $inside) { continue }
+        $same = Test-PathBoundaryPrefix -Path $entry.Path -Prefix $Full
+        if ($entry.Scope -eq 'tree' -or $same) { return New-DenyResult -Denied $true -Reason $entry.Id -Path $Full }
+    }
+    foreach ($entry in @($ordered | Sort-Object { $_.Path.Length })) {
+        if (Test-PathBoundaryPrefix -Path $entry.Path -Prefix $Full) {
+            return New-DenyResult -Denied $true -Reason ('ancestor-of:' + $entry.Id) -Path $Full
+        }
+    }
+
+    if ($core.ProfilesDir -and (Test-PathBoundaryPrefix -Path $Full -Prefix $core.ProfilesDir)) {
+        $below = $Full.Substring($core.ProfilesDir.Length).TrimStart('\')
+        $first = $below.Split([char]'\')[0]
+        if ($first -and -not $first.Equals($core.OwnProfileName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return New-DenyResult -Denied $true -Reason 'other-profile' -Path $Full
+        }
+    }
+    if ($Descendant) { return New-DenyResult -Denied $false -Reason '' -Path $Full }
+
+    if (Test-SecretShape -Segments (@($segments) + @($Normalized.Segments)) -SecretParts $core.SecretParts) {
+        return New-DenyResult -Denied $true -Reason 'secret-shape' -Path $Full
+    }
+    return $null
+}
+
 function Test-DenyPath {
     [CmdletBinding()]
-    param([Parameter(Position = 0)][string]$Path, [string[]]$ExtraDeny = @())
+    param([Parameter(Position = 0)][string]$Path, [string[]]$ExtraDeny = @(), [switch]$Refresh)
     try {
-        $core = Get-DenyCore
+        $core = Get-DenyCore -Refresh:$Refresh
         if (-not $core.Valid) { return New-DenyResult -Denied $true -Reason $core.Reason -Path $null }
         $normalized = ConvertTo-DenyPath -Path $Path
         if (-not $normalized.Ok) { return New-DenyResult -Denied $true -Reason $normalized.Reason -Path $null }
+        if ($normalized.Base.StartsWith('\\') -and -not (Test-UncAllowed -Path $normalized.Path -Core $core)) {
+            return New-DenyResult -Denied $true -Reason 'unc-not-allowed' -Path $null
+        }
         $full = Resolve-DenyLongPath -Path $normalized.Path
         $tail = $full.Substring($normalized.Base.Length)
         $segments = @($tail.Split($script:Backslash, [System.StringSplitOptions]::RemoveEmptyEntries))
         if ($segments.Count -eq 0) { return New-DenyResult -Denied $true -Reason 'drive-root' -Path $full }
 
-        $entries = New-Object 'System.Collections.Generic.List[object]'
-        $entries.AddRange([object[]]@($core.Entries))
-        foreach ($extra in @($ExtraDeny)) {
-            if ([string]::IsNullOrWhiteSpace($extra)) { continue }
-            $expandedExtra = Expand-DenyPlaceholder -Value $extra
-            $normalizedExtra = if ($null -ne $expandedExtra) { ConvertTo-DenyPath -Path $expandedExtra } else { $null }
-            if ($null -eq $normalizedExtra -or -not $normalizedExtra.Ok) {
-                return New-DenyResult -Denied $true -Reason 'extra-deny-invalid' -Path $full
-            }
-            $entries.Add([pscustomobject]@{
-                    Id    = 'extra-deny'
-                    Path  = (Resolve-DenyLongPath -Path $normalizedExtra.Path)
-                    Scope = 'tree'
-                })
-        }
-        $ordered = @($entries | Sort-Object { $_.Path.Length } -Descending)
-
-        foreach ($entry in $ordered) {
-            $inside = Test-PathBoundaryPrefix -Path $full -Prefix $entry.Path
-            if (-not $inside) { continue }
-            $same = Test-PathBoundaryPrefix -Path $entry.Path -Prefix $full
-            if ($entry.Scope -eq 'tree' -or $same) { return New-DenyResult -Denied $true -Reason $entry.Id -Path $full }
-        }
-        foreach ($entry in @($ordered | Sort-Object { $_.Path.Length })) {
-            if (Test-PathBoundaryPrefix -Path $entry.Path -Prefix $full) {
-                return New-DenyResult -Denied $true -Reason ('ancestor-of:' + $entry.Id) -Path $full
-            }
-        }
-
-        if ($core.ProfilesDir -and (Test-PathBoundaryPrefix -Path $full -Prefix $core.ProfilesDir)) {
-            $below = $full.Substring($core.ProfilesDir.Length).TrimStart('\')
-            $first = $below.Split([char]'\')[0]
-            if ($first -and -not $first.Equals($core.OwnProfileName, [System.StringComparison]::OrdinalIgnoreCase)) {
-                return New-DenyResult -Denied $true -Reason 'other-profile' -Path $full
-            }
-        }
-
-        foreach ($segment in (@($segments) + @($normalized.Segments))) {
-            foreach ($pattern in $core.SecretNames) {
-                if ($segment -like $pattern) { return New-DenyResult -Denied $true -Reason 'secret-shape' -Path $full }
-            }
-        }
+        $context = New-DenyContext -Core $core -ExtraDeny $ExtraDeny
+        if ($null -eq $context) { return New-DenyResult -Denied $true -Reason 'extra-deny-invalid' -Path $full }
+        $verdict = Get-DenyVerdict -Context $context -Normalized $normalized -Full $full
+        if ($null -ne $verdict) { return $verdict }
 
         $current = $normalized.Base
         for ($i = 0; $i -lt $segments.Count; $i++) {
@@ -414,4 +761,163 @@ function Get-DirectoryEmptyState {
     catch [System.IO.DirectoryNotFoundException] { return 'absent' }
     catch [System.UnauthorizedAccessException] { return 'denied' }
     catch { return 'unknown' }
+}
+
+function Get-TreeProfile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Path,
+        [string[]]$ExtraDeny = @(),
+        [ValidateRange(1, 2147483647)][int]$MaxEntries = 200000,
+        [object[]]$Matchers
+    )
+    $descendantMatchers = @()
+    if ($PSBoundParameters.ContainsKey('Matchers')) { $descendantMatchers = @($Matchers) }
+    else {
+        try { $descendantMatchers = @(Get-DescendantMatchers) }
+        catch { return [pscustomobject]@{ Root = $null; Reason = 'matchers-unavailable'; Entries = 0; Files = 0; Dirs = 0; Bytes = [long]0; NewestWriteUtc = $null; OldestWriteUtc = $null; LinksInside = 0; SecretShaped = 0; Protected = @(); ProtectedCount = 0; Unverifiable = 1; Truncated = $false } }
+    }
+    $result = [ordered]@{
+        Root           = $null
+        Reason         = ''
+        Entries        = 0
+        Files          = 0
+        Dirs           = 0
+        Bytes          = [long]0
+        NewestWriteUtc = $null
+        OldestWriteUtc = $null
+        LinksInside    = 0
+        SecretShaped   = 0
+        Protected      = @()
+        ProtectedCount = 0
+        Unverifiable   = 0
+        Truncated      = $false
+    }
+    $protectedList = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $core = Get-DenyCore
+        if (-not $core.Valid) { $result.Reason = $core.Reason; $result.Unverifiable = 1; return [pscustomobject]$result }
+        $normalized = ConvertTo-DenyPath -Path $Path
+        if (-not $normalized.Ok) { $result.Reason = $normalized.Reason; $result.Unverifiable = 1; return [pscustomobject]$result }
+        if ($normalized.Base.StartsWith('\\') -and -not (Test-UncAllowed -Path $normalized.Path -Core $core)) {
+            $result.Reason = 'unc-not-allowed'
+            $result.Unverifiable = 1
+            return [pscustomobject]$result
+        }
+        $root = Resolve-DenyLongPath -Path $normalized.Path
+        $result.Root = $root
+        $context = New-DenyContext -Core $core -ExtraDeny $ExtraDeny
+        if ($null -eq $context) { $result.Reason = 'extra-deny-invalid'; $result.Unverifiable = 1; return [pscustomobject]$result }
+        $related = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($entry in @($context.Ordered)) {
+            if ((Test-PathBoundaryPrefix -Path $entry.Path -Prefix $root) -or (Test-PathBoundaryPrefix -Path $root -Prefix $entry.Path)) {
+                $related.Add($entry)
+            }
+        }
+        $scoped = [pscustomobject]@{ Core = $core; Ordered = $related.ToArray() }
+
+        $state = Get-PathState -Path $root
+        if ($state -ne 'present') { $result.Reason = $state; $result.Unverifiable = 1; return [pscustomobject]$result }
+        $rootLink = [DenyNative]::LinkProbe($root)
+        if ($rootLink -eq 1) {
+            $result.Reason = 'root-is-link'
+            $result.LinksInside = 1
+            $result.Unverifiable = 1
+            return [pscustomobject]$result
+        }
+        if ($rootLink -ne 0) { $result.Reason = 'unverifiable'; $result.Unverifiable = 1; return [pscustomobject]$result }
+        $rootAttributes = & $script:PathAttributeProvider (ConvertTo-ProbePath -Path $root)
+        if (-not ($rootAttributes -band [System.IO.FileAttributes]::Directory)) {
+            $result.Reason = 'not-a-directory'
+            $result.Unverifiable = 1
+            return [pscustomobject]$result
+        }
+
+        $rootSegments = [string[]]@($normalized.Segments)
+        $seed = Test-SecretShape -Segments $rootSegments -SecretParts $core.SecretParts
+        $stack = New-Object 'System.Collections.Generic.Stack[object]'
+        $stack.Push([pscustomobject]@{ Dir = $root; Rel = ''; Segments = $rootSegments; Secret = $seed })
+        $newest = $null
+        $oldest = $null
+        $bytes = [long]0
+        while ($stack.Count -gt 0 -and -not $result.Truncated) {
+            $item = $stack.Pop()
+            $probeDirectory = ConvertTo-ProbePath -Path $item.Dir
+            try {
+                if ($null -eq $probeDirectory) { throw 'unprobeable' }
+                $children = @(& $script:TreeEntryProvider $probeDirectory)
+            }
+            catch {
+                $result.Unverifiable++
+                continue
+            }
+            $prefix = $item.Dir.TrimEnd('\') + '\'
+            foreach ($child in $children) {
+                if ($result.Entries -ge $MaxEntries) { $result.Truncated = $true; break }
+                $result.Entries++
+                $name = $null
+                try {
+                    $name = [string]$child.Name
+                    $attributes = $child.Attributes
+                    $isDirectory = [bool]($attributes -band [System.IO.FileAttributes]::Directory)
+                    $isReparse = [bool]($attributes -band [System.IO.FileAttributes]::ReparsePoint)
+                    $written = [datetime]$child.LastWriteTimeUtc
+                    $length = [long]0
+                    if (-not $isDirectory -and -not $isReparse) { $length = [long]$child.Length }
+                }
+                catch {
+                    $result.Unverifiable++
+                    continue
+                }
+                $childPath = $prefix + $name
+                $relative = if ($item.Rel) { $item.Rel + '\' + $name } else { $name }
+                $isLink = $false
+                if ($isReparse) {
+                    $probe = [DenyNative]::LinkProbe($childPath)
+                    if ($probe -eq 1) { $isLink = $true }
+                    elseif ($probe -ne 0) { $result.Unverifiable++; continue }
+                    else { try { if (-not $isDirectory) { $length = [long]$child.Length } } catch { $result.Unverifiable++; continue } }
+                }
+                if ($isDirectory) { $result.Dirs++ } else { $result.Files++ }
+                if (-not $isLink) { $bytes += $length }
+                if ($null -eq $newest -or $written -gt $newest) { $newest = $written }
+                if ($null -eq $oldest -or $written -lt $oldest) { $oldest = $written }
+
+                $segments = [string[]]@($item.Segments + $name)
+                $secret = $item.Secret -or (Test-SecretShape -Segments $segments -SecretParts $core.SecretParts -TailOnly)
+                if ($secret) { $result.SecretShaped++ }
+                $denied = $secret
+                if ($isLink) { $result.LinksInside++; $denied = $true }
+                if (-not $denied) {
+                    $childNormalized = ConvertTo-DenyPath -Path $childPath
+                    if (-not $childNormalized.Ok) { $denied = $true }
+                    else {
+                        $verdict = Get-DenyVerdict -Context $scoped -Normalized $childNormalized -Full $childNormalized.Path -Descendant
+                        if ($verdict.Denied) { $denied = $true }
+                        else {
+                            foreach ($matcher in $descendantMatchers) {
+                                if ($matcher.IsMatch($childNormalized.Path)) { $denied = $true; break }
+                            }
+                        }
+                    }
+                }
+                if ($denied) {
+                    $result.ProtectedCount++
+                    if ($protectedList.Count -lt 200) { $protectedList.Add($relative) }
+                }
+                if ($isDirectory -and -not $isLink) {
+                    $stack.Push([pscustomobject]@{ Dir = $childPath; Rel = $relative; Segments = $segments; Secret = $secret })
+                }
+            }
+        }
+        $result.Bytes = $bytes
+        $result.NewestWriteUtc = $newest
+        $result.OldestWriteUtc = $oldest
+    }
+    catch {
+        $result.Reason = 'walk-failed'
+        $result.Unverifiable++
+    }
+    $result.Protected = $protectedList.ToArray()
+    [pscustomobject]$result
 }

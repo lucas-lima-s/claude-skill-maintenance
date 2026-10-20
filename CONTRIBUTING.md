@@ -22,16 +22,27 @@ pwsh -NoProfile -Command "$PSVersionTable.PSVersion.ToString()"  # 7.x required 
   `Get-CloudOnlyState`, `Test-ProtectedPath`, `Get-PathLocker`) plus config loading
   (`Import-MaintenanceConfig`, `Get-MaintenanceConfig`, `Test-MaintenanceConfigured`),
   and dot-sources `denycore.ps1` (the fixed denial core and `Get-PathState`),
-  `plan.ps1` (hashed plans), `measure.ps1` and `quarantine.ps1`. Keep function
-  names stable: `SKILL.md` and `references/` use them by name. Every new `.ps1`
-  goes into the parse test and the CI parse gate.
+  `plan.ps1` (hashed plans, schema 2), `execution_log.ps1` (the write-ahead log),
+  `measure.ps1` and `quarantine.ps1`. `executors.ps1` holds the executors of the
+  actions that have no path and dot-sources all of them. Keep function names and
+  parameters stable: `SKILL.md`, `SETUP.md` and `references/` use them by name,
+  and a test checks that every function and parameter the documentation shows
+  exists. Every new `.ps1` goes into the parse test and the CI parse gate.
 - The Python helpers (`dedup_sha256.py`, `git_predicates.py`, `owner.py`,
   `catalog.py`, `report.py`) are stdlib only. The predicates behind a destructive
   step live in code with tests, never only in prose, so that the step cannot ship
   untested. `dedup_sha256.py`, `owner.py`, `catalog.py` and `report.py` never delete
-  or touch a candidate path; `git_predicates.py` deletes only a branch ref, after a
-  verified bundle, and only with `--apply`. Deleting stays the caller's job, gated
-  by the "R" rule (confirm before destroying).
+  or touch a candidate path; `git_predicates.py` deletes only a branch ref that
+  an approved plan item names (local with an OID-pinned `git update-ref -d`,
+  remote with a lease-pinned push), after a verified bundle, and only with
+  `--apply`. Deleting stays the caller's job, gated by the "R" rule (confirm
+  before destroying).
+- The closed list of destructive actions lives in `SKILL.md`, and each entry is a
+  plan action id in `scripts/plan.ps1`. A new action needs all of: an id in
+  `PlanActions` and its `approved_identity` shape, an executor (a function in
+  `scripts/executors.ps1`, or a documented helper), an entry in the list in
+  `SKILL.md`, and an update to the consistency tests in `tests/test_skill_safety.py`.
+  Never add a command that is on the forbidden list.
 - The denial core is data in `scripts/denycore.json` read by PowerShell and by the
   catalog validator. A change that removes or weakens an entry needs its own test
   and a changelog line: the config may only add protections.
@@ -45,11 +56,13 @@ pwsh -NoProfile -Command "$PSVersionTable.PSVersion.ToString()"  # 7.x required 
    "not configured", never a real path.
 2. Update `SKILL.md`'s scope table and the scope's file under `references/`
    together; they must stay consistent (scope name, aliases, reference file,
-   whether it is part of `all`). Destructive scopes stay out of `all`. Names and
-   aliases are closed and unique; `scripts/report.py` (`SCOPES`, `SCOPE_ALIASES`)
-   and the coverage matrix test must agree with the table. Keep every new
-   reference free of the commands on the closed action list (see
-   `tests/test_skill_safety.py`).
+   whether it is part of `all`). `all` is not a read-only set: every batch of
+   it still follows the R rule, and a scope that is risky or needs privilege
+   stays out of it. Names and aliases are closed and unique;
+   `scripts/report.py` (`SCOPES`, `SCOPE_ALIASES`) and the coverage matrix test
+   must agree with the table. Keep every new reference free of the forbidden
+   commands (see `tests/test_skill_safety.py`) and of any step that deletes
+   without a plan item or a catalog entry.
 3. State explicitly what happens when the new config key is unset: report
    `<scope>: not configured, see SETUP.md` and skip; never guess a default, never
    create a directory.
@@ -74,9 +87,12 @@ pwsh -NoProfile -Command "$PSVersionTable.PSVersion.ToString()"  # 7.x required 
 ## The no-machine-specifics rule
 
 **No real drive letter beyond `C` and `D`, no username, no repository, client,
-account or game name, no product filename may ever be committed to `SKILL.md`,
-`SETUP.md`, the example config, a reference, the catalog or a test (synthetic
-letters such as `Z` in test fixtures are fine).** Every path a phase
+account, employer or game name may ever be committed to `SKILL.md`, `SETUP.md`,
+the example config, a reference, the catalog or a test (synthetic letters such
+as `Z` in test fixtures are fine). The tracked catalog may name widely used
+developer tools and operating-system or hardware vendor components, because a
+generic cache of such a tool exists on every machine; anything that identifies
+a person, a company or a game belongs in the local catalog.** Every path a phase
 needs comes from `config/maintenance.json` (gitignored, user-owned) or an
 environment variable named in `SETUP.md`. Machine-specific catalog entries live
 in `config/catalog.local.json`, and the repository list in `data/repos.json`
@@ -90,7 +106,16 @@ your own machine into an example, replace it with a placeholder
   PATH (they are skipped otherwise, not failed).
 - Run `ruff check`, `ruff format --check` and, when you have it, `pyright`; the
   hygiene test reads the gitignored `hygiene.local.toml` and is skipped without
-  it, so make sure it ran before you publish.
+  it, so make sure it ran before you publish. The full suite takes several
+  minutes because the PowerShell tests start many `pwsh` processes.
+- `SKILL.md` stays at 200 lines or fewer, and its `allowed-tools` never lists
+  `Bash` or `PowerShell`; a test keeps both.
+- The documentation is tested against the code: every plan action has an
+  executor, a Python handler or a documented manual path; no forbidden command
+  or `-Exempt` call without `-CatalogId` appears in a code block; and every
+  PowerShell function and parameter and every Python option that an example
+  shows exists in `scripts/`. A new example must therefore quote its
+  placeholders (`'<work-dir>'`) so that it parses.
 - If you touch `dedup_sha256.py`, keep its JSON contract
   (`duplicate_groups`, `keep`, `delete`, `reclaim_gb`, `groups[].sha256`,
   `groups[].members[].path|size`) byte-for-byte identical unless you also update

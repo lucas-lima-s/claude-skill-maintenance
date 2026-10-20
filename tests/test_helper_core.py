@@ -114,6 +114,7 @@ def test_denycore_json_is_placeholder_only_and_complete():
     names = set(data["secret_names"])
     expected = {".ssh", ".aws", ".env", ".env.*", "*.pem", "*.key", "*.p12", "credentials*"}
     assert expected <= names
+    assert set(data["allow_unc"]) == set()
     assert any(name.startswith("Login Data") for name in names)
     assert any(name.startswith("Cookies") for name in names)
 
@@ -185,6 +186,29 @@ def build_cases(world: dict) -> dict[str, dict]:
         "secret_key": case(str(fx / "secrets" / "server.KEY")),
         "secret_p12": case(str(fx / "secrets" / "bundle.p12")),
         "secret_credentials": case(str(fx / "secrets" / "credentials.json")),
+        "secret_git_credentials": case(str(fx / "secrets" / ".git-credentials")),
+        "secret_npmrc": case(str(fx / "secrets" / ".npmrc")),
+        "secret_pypirc": case(str(fx / "secrets" / ".pypirc")),
+        "secret_dot_credentials": case(str(fx / "secrets" / ".claude" / ".credentials.json")),
+        "secret_docker_config": case(str(fx / "secrets" / ".docker" / "config.json")),
+        "secret_docker_config_upper": case(str(fx / "secrets" / ".DOCKER" / "CONFIG.JSON")),
+        "secret_kube": case(str(fx / "secrets" / ".kube" / "config")),
+        "secret_azure": case(str(fx / "secrets" / ".azure" / "msal_token_cache.json")),
+        "secret_gnupg": case(str(fx / "secrets" / ".gnupg" / "pubring.kbx")),
+        "secret_netrc": case(str(fx / "secrets" / ".netrc")),
+        "secret_gh_hosts": case(str(fx / "secrets" / "gh" / "hosts.yml")),
+        "secret_token_file": case(str(fx / "secrets" / "api.token")),
+        "secret_pfx": case(str(fx / "secrets" / "bundle.pfx")),
+        "secret_kdbx": case(str(fx / "secrets" / "vault.kdbx")),
+        "secret_id_rsa": case(str(fx / "secrets" / "id_rsa.pub")),
+        "secret_id_ed25519": case(str(fx / "secrets" / "id_ed25519")),
+        "lookalike_docker_other": case(str(fx / "work" / ".docker" / "daemon.json")),
+        "lookalike_config_json": case(str(fx / "work" / "config.json")),
+        "lookalike_tokens": case(str(fx / "work" / "tokens.txt")),
+        "unc_share": case("\\\\fileserver\\share\\dir\\x"),
+        "unc_forward": case("//fileserver/share/dir/x"),
+        "unc_extended": case("\\\\?\\UNC\\fileserver\\share\\dir\\x"),
+        "unc_server_only": case("\\\\fileserver"),
         "lookalike_environment": case(str(fx / "work" / "environment.txt")),
         "lookalike_keys": case(str(fx / "work" / "keyboard.keys")),
         "lookalike_monkey": case(str(fx / "work" / "monkey")),
@@ -253,6 +277,29 @@ EXPECTED = {
     "secret_key": (True, "secret-shape"),
     "secret_p12": (True, "secret-shape"),
     "secret_credentials": (True, "secret-shape"),
+    "secret_git_credentials": (True, "secret-shape"),
+    "secret_npmrc": (True, "secret-shape"),
+    "secret_pypirc": (True, "secret-shape"),
+    "secret_dot_credentials": (True, "secret-shape"),
+    "secret_docker_config": (True, "secret-shape"),
+    "secret_docker_config_upper": (True, "secret-shape"),
+    "secret_kube": (True, "secret-shape"),
+    "secret_azure": (True, "secret-shape"),
+    "secret_gnupg": (True, "secret-shape"),
+    "secret_netrc": (True, "secret-shape"),
+    "secret_gh_hosts": (True, "secret-shape"),
+    "secret_token_file": (True, "secret-shape"),
+    "secret_pfx": (True, "secret-shape"),
+    "secret_kdbx": (True, "secret-shape"),
+    "secret_id_rsa": (True, "secret-shape"),
+    "secret_id_ed25519": (True, "secret-shape"),
+    "lookalike_docker_other": (False, ""),
+    "lookalike_config_json": (False, ""),
+    "lookalike_tokens": (False, ""),
+    "unc_share": (True, "unc-not-allowed"),
+    "unc_forward": (True, "unc-not-allowed"),
+    "unc_extended": (True, "unc-not-allowed"),
+    "unc_server_only": (True, "unc-not-allowed"),
     "lookalike_environment": (False, ""),
     "lookalike_keys": (False, ""),
     "lookalike_monkey": (False, ""),
@@ -539,3 +586,81 @@ def test_state_reports_junction_as_present_without_following(world):
         pytest.skip("cannot create a junction here")
     script = "(Get-PathState -Path $data.link) | ConvertTo-Json -Compress"
     assert run_ps(world["work"], script, {"link": str(world["junction"])}) == "present"
+
+
+SECRET_FLOOR_MINIMUM = {
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".azure",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    ".docker\\config.json",
+    "hosts.yml",
+    ".credentials*",
+    "credentials*",
+    "Login Data*",
+    "Cookies*",
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.kdbx",
+    "*.token",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_ecdsa*",
+    "id_dsa*",
+    "*.ppk",
+    ".pgpass",
+    ".my.cnf",
+    "*.p8",
+    "*.jks",
+    "*.keystore",
+    ".vault-token",
+    "credentials.env*",
+    "credentials.json",
+    "Login Data",
+    "Cookies",
+    "*.tfvars",
+    "terraform.tfvars",
+    "*.ovpn",
+    "id_rsa",
+    "id_ed25519",
+    "secrets.json",
+    "secrets.*.json",
+    "service-account*.json",
+    "wallet.dat",
+}
+
+FLOOR_SCRIPT = """
+$core = Get-DenyCore
+[ordered]@{
+    floor = @($script:DenyFloorSecretNames)
+    core = @($core.SecretNames)
+} | ConvertTo-Json -Depth 3 -Compress
+"""
+
+
+@needs_windows
+def test_embedded_secret_floor_is_exactly_the_minimum_union_and_json_is_a_superset(tmp_path):
+    out = run_ps(tmp_path, FLOOR_SCRIPT, {})
+    assert set(out["floor"]) == SECRET_FLOOR_MINIMUM
+    assert len(out["floor"]) == len(set(out["floor"]))
+    data = json.loads(DENYCORE_JSON.read_text(encoding="utf-8"))
+    assert SECRET_FLOOR_MINIMUM <= set(data["secret_names"])
+    assert set(out["core"]) == SECRET_FLOOR_MINIMUM | set(data["secret_names"])
+
+
+@needs_windows
+def test_json_cannot_remove_a_secret_floor_name(tmp_path):
+    pruned = tmp_path / "pruned.json"
+    pruned.write_text('{"version": 1, "protected": [], "secret_names": [], "allow_unc": []}', encoding="utf-8")
+    script = "$script:DenyCorePath = $data.pruned\n" + FLOOR_SCRIPT
+    out = run_ps(tmp_path / "work", script, {"pruned": str(pruned)})
+    assert SECRET_FLOOR_MINIMUM <= set(out["core"])

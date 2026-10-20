@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -45,17 +46,55 @@ SECRET_SEGMENTS = (
     ".ssh",
     ".aws",
     ".gnupg",
+    ".kube",
+    ".azure",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".git-credentials",
+    ".vault-token",
+    ".docker/config.json",
+    ".my.cnf",
+    "hosts.yml",
+    ".credentials*",
+    "credentials*",
+    "credentials.env*",
+    "credentials.json",
     "login data",
+    "login data*",
     "cookies",
+    "cookies*",
     ".env",
     ".env.*",
     "*.pem",
     "*.key",
+    "*.ppk",
+    "*.p8",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "*.kdbx",
+    "*.token",
+    "*.tfvars",
+    "terraform.tfvars",
+    "*.ovpn",
     "id_rsa",
+    "id_rsa*",
+    "id_dsa*",
+    "id_ecdsa*",
     "id_ed25519",
-    "credentials.env*",
-    "credentials.json",
+    "id_ed25519*",
+    "secrets.json",
+    "secrets.*.json",
+    "service-account*.json",
+    "wallet.dat",
 )
+
+DENYCORE_PATH = Path(__file__).resolve().parent / "denycore.json"
+DRIVE_SEGMENT = re.compile(r"^[A-Za-z]:$")
+LONG_PATH_PREFIXES = ("//?/", "//./")
 
 KEBAB_ID = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -116,8 +155,52 @@ def _has_wildcard(text: str) -> bool:
     return "*" in text or "?" in text
 
 
+@functools.cache
+def _load_denycore_names(key: tuple[int, int] | None) -> tuple[str, ...]:
+    if key is None:
+        return ()
+    try:
+        data = json.loads(DENYCORE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    names = data.get("secret_names") if isinstance(data, dict) else None
+    if not isinstance(names, list):
+        return ()
+    return tuple(name.replace("\\", "/").lower() for name in names if isinstance(name, str) and name.strip())
+
+
+def _denycore_key() -> tuple[int, int] | None:
+    try:
+        info = DENYCORE_PATH.stat()
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_size)
+
+
+@functools.cache
+def _shapes_for(key: tuple[int, int] | None) -> tuple[str, ...]:
+    shapes: list[str] = list(SECRET_SEGMENTS)
+    for name in _load_denycore_names(key):
+        if name not in shapes:
+            shapes.append(name)
+    return tuple(shapes)
+
+
+def _secret_shapes() -> tuple[str, ...]:
+    return _shapes_for(_denycore_key())
+
+
 def _secret_segment(segment: str) -> bool:
-    return any(fnmatchcase(segment, shape) for shape in SECRET_SEGMENTS)
+    return any(fnmatchcase(segment, shape) for shape in _secret_shapes() if "/" not in shape)
+
+
+def _secret_relative(relative: list[str]) -> bool:
+    if any(_secret_segment(segment) for segment in relative):
+        return True
+    joined = "/".join(relative)
+    return any(
+        fnmatchcase(joined, shape) or fnmatchcase(joined, "*/" + shape) for shape in _secret_shapes() if "/" in shape
+    )
 
 
 def _pattern_segments(pattern: str) -> list[str]:
@@ -169,9 +252,16 @@ def _pattern_errors(pattern: object) -> list[str]:
             errors.append(f"pattern contains a Users segment: {pattern}")
         if _secret_segment(lowered):
             errors.append(f"pattern targets a secret shape ({segment}): {pattern}")
+    lowered_segments = [segment.lower() for segment in segments[1:]]
+    if not any(_secret_segment(segment) for segment in lowered_segments) and _secret_relative(lowered_segments):
+        errors.append(f"pattern targets a secret shape ({'/'.join(lowered_segments)}): {pattern}")
     last = segments[-1].lower()
     if _has_wildcard(last):
-        reachable = [shape for shape in SECRET_SEGMENTS if not _has_wildcard(shape) and fnmatchcase(shape, last)]
+        reachable = [
+            shape
+            for shape in _secret_shapes()
+            if "/" not in shape and not _has_wildcard(shape) and fnmatchcase(shape, last)
+        ]
         if reachable:
             errors.append(f"last segment can resolve to a secret shape ({reachable[0]}): {pattern}")
     return errors
@@ -304,8 +394,37 @@ def load_catalog(
     return merged
 
 
+def _canonical(path: object) -> tuple[str, list[str], str]:
+    text = str(path).replace("\\", "/")
+    if text[:4] in LONG_PATH_PREFIXES:
+        text = text[4:]
+        if text[:4].lower() == "unc/":
+            text = "//" + text[4:]
+    lead = "//" if text.startswith("//") else ("/" if text.startswith("/") else "")
+    parts: list[str] = []
+    problem = ""
+    for part in text.split("/"):
+        if part in ("", "."):
+            continue
+        if not problem:
+            if part == "..":
+                problem = "path has a '..' segment"
+            elif part != part.rstrip(". "):
+                problem = "path has a segment with a trailing dot or space"
+            elif ":" in part and not (not parts and not lead and DRIVE_SEGMENT.match(part)):
+                problem = "path has a colon outside the drive letter"
+        parts.append(part)
+    return lead, parts, problem
+
+
 def _normalize(path: object) -> str:
-    return str(path).replace("\\", "/").rstrip("/")
+    lead, parts, _ = _canonical(path)
+    return lead + "/".join(parts)
+
+
+@functools.cache
+def _segment_pattern(segment: str) -> re.Pattern[str]:
+    return re.compile(_segment_regex(segment))
 
 
 def _segment_regex(segment: str) -> str:
@@ -320,9 +439,10 @@ def _segment_regex(segment: str) -> str:
     return "".join(out)
 
 
-def _compile(pattern: str, env: Mapping[str, str]) -> tuple[re.Pattern[str], str] | None:
+def _compile(pattern: str, env: Mapping[str, str]) -> tuple[re.Pattern[str], str, int, str] | None:
     segments = _pattern_segments(pattern)
-    root = _normalize(env.get(segments[0], "")).lower()
+    raw_root = env.get(segments[0], "")
+    root = _normalize(raw_root).lower()
     if not root:
         return None
     expression = re.escape(root)
@@ -331,7 +451,49 @@ def _compile(pattern: str, env: Mapping[str, str]) -> tuple[re.Pattern[str], str
             expression += "(?:/[^/]+)*"
         else:
             expression += "/" + _segment_regex(segment)
-    return re.compile(f"^{expression}$"), root
+    return re.compile(f"^{expression}$"), root, len(_canonical(raw_root)[1]), str(raw_root)
+
+
+def _reaches_below(pattern: tuple[str, ...], path: tuple[str, ...]) -> bool:
+    @functools.cache
+    def walk(pattern_index: int, path_index: int) -> bool:
+        if path_index == len(path):
+            return any(segment != "**" for segment in pattern[pattern_index:])
+        if pattern_index == len(pattern):
+            return False
+        segment = pattern[pattern_index]
+        if segment == "**":
+            return walk(pattern_index + 1, path_index) or walk(pattern_index, path_index + 1)
+        return bool(_segment_pattern(segment).fullmatch(path[path_index])) and walk(pattern_index + 1, path_index + 1)
+
+    return walk(0, 0)
+
+
+def _confined(real: str, raw_root: str, relative: list[str]) -> bool:
+    try:
+        resolved = os.path.realpath(real)
+        resolved_root = os.path.realpath(raw_root)
+    except (OSError, ValueError):
+        return False
+    expected = os.path.join(resolved_root, *relative)
+    return os.path.normcase(os.path.normpath(resolved)) == os.path.normcase(os.path.normpath(expected))
+
+
+def _refused(path: str, reason: str) -> Match:
+    return Match(
+        path=path,
+        entry_ids=(),
+        decision="denied",
+        reason=reason,
+        entry_type="",
+        exempt=False,
+        regen_cost="",
+        owner_check="",
+        min_age_days=0,
+        files=0,
+        size_bytes=0,
+        newest_mtime=0.0,
+    )
 
 
 def _is_link(info: os.stat_result) -> bool:
@@ -391,11 +553,15 @@ def _scan(root: str) -> _Scan:
     return scan
 
 
-def _judge(entry: Mapping, status: str, relative: list[str], at_root: bool, scan_root: str, threshold: float):
+def _judge(
+    entry: Mapping, status: str, relative: list[str], at_root: bool, scan_root: str, threshold: float, confined: bool
+):
     if entry["neverTouch"]:
         return "never-touch", "entry is marked neverTouch", _Scan()
-    if at_root or any(_secret_segment(segment) for segment in relative):
+    if at_root or _secret_relative(relative):
         return "denied", "path is a placeholder root or has a secret shape", _Scan()
+    if not confined:
+        return "denied", "path resolves outside its lexical location (link, junction or short name)", _Scan()
     scan = _scan(scan_root)
     if status != "verified":
         return "report-only", f"entry status is {status}", scan
@@ -404,6 +570,19 @@ def _judge(entry: Mapping, status: str, relative: list[str], at_root: bool, scan
     if scan.newest > threshold:
         return "vetoed", f"file newer than {entry['minAgeDays']} days: {scan.newest_path}", scan
     return "candidate", "all files are older than the minimum age", scan
+
+
+def _overlapping_guard(lead: str, lowered: list[str], guards: list[tuple[Mapping, re.Pattern[str], str, list[str]]]):
+    joined = lead + "/".join(lowered)
+    for entry, expression, root, segments in guards:
+        for end in range(1, len(lowered) + 1):
+            if expression.match(lead + "/".join(lowered[:end])):
+                return entry["id"]
+        if joined.startswith(root + "/"):
+            below = tuple(joined[len(root) + 1 :].split("/"))
+            if _reaches_below(tuple(segment.lower() for segment in segments[1:]), below):
+                return entry["id"]
+    return None
 
 
 def match_entries(
@@ -416,26 +595,34 @@ def match_entries(
     statuses = validate_catalog(catalog, (), today)
     roots = dict(default_env() if env is None else env)
     compiled = []
+    guards = []
     for entry in catalog["entries"]:
         built = _compile(entry["pattern"], roots)
         if built is not None:
-            compiled.append((entry, built[0], built[1]))
+            compiled.append((entry, *built))
+            if entry["neverTouch"]:
+                guards.append((entry, built[0], built[1], _pattern_segments(entry["pattern"])))
     now_ts = _timestamp(now)
     placeholder_roots = {_normalize(value).lower() for value in roots.values() if value}
-    best: dict[str, tuple[tuple[int, str], Match, list[str]]] = {}
+    best: dict[str, tuple[tuple[int, str], Match, list[str], str, list[str]]] = {}
+    refused: dict[str, Match] = {}
     for raw in paths:
-        parts = _normalize(raw).split("/")
+        lead, parts, problem = _canonical(raw)
+        if problem:
+            refused[str(raw)] = _refused(str(raw), problem)
+            continue
         lowered_parts = [part.lower() for part in parts]
-        for entry, expression, root in compiled:
+        for entry, expression, root, root_count, raw_root in compiled:
             for end in range(1, len(parts) + 1):
-                prefix = "/".join(lowered_parts[:end])
+                prefix = lead + "/".join(lowered_parts[:end])
                 if not prefix or not expression.match(prefix):
                     continue
-                real = "/".join(parts[:end])
+                real = lead + "/".join(parts[:end])
                 relative = prefix[len(root) :].strip("/").split("/") if len(prefix) > len(root) else []
                 threshold = now_ts - entry["minAgeDays"] * 86400
+                confined = entry["neverTouch"] or _confined(real, raw_root, parts[root_count:end])
                 decision, reason, scan = _judge(
-                    entry, statuses[entry["id"]], relative, prefix in placeholder_roots, real, threshold
+                    entry, statuses[entry["id"]], relative, prefix in placeholder_roots, real, threshold, confined
                 )
                 match = Match(
                     path=real,
@@ -454,11 +641,23 @@ def match_entries(
                 rank = (DECISION_RANK[decision], entry["id"])
                 known = best.get(prefix)
                 if known is None:
-                    best[prefix] = (rank, match, [entry["id"]])
+                    best[prefix] = (rank, match, [entry["id"]], lead, lowered_parts[:end])
                 else:
                     known[2].append(entry["id"])
                     if rank < known[0]:
-                        best[prefix] = (rank, match, known[2])
+                        best[prefix] = (rank, match, known[2], lead, lowered_parts[:end])
                 break
-    results = [replace(match, entry_ids=tuple(sorted(set(ids)))) for _, match, ids in best.values()]
+    results = []
+    for _, match, ids, lead, lowered in best.values():
+        if match.decision != "never-touch":
+            guard = _overlapping_guard(lead, lowered, guards)
+            if guard is not None:
+                ids = [*ids, guard]
+                match = replace(
+                    match,
+                    decision="never-touch",
+                    reason=f"neverTouch entry {guard} covers this path, an ancestor or a descendant",
+                )
+        results.append(replace(match, entry_ids=tuple(sorted(set(ids)))))
+    results.extend(refused.values())
     return sorted(results, key=lambda item: item.path.lower())

@@ -14,21 +14,47 @@ scopes have their own files, `references/docker.md` and
 
 ## Cross-cutting rules
 
-- **Elevation:** `system`, `registry` and parts of `games` need an elevated
-  shell. Before any admin action, create a System Restore point
-  (`Checkpoint-Computer`) and confirm BitLocker state (`Get-BitLockerVolume`).
+- **Elevation:** `system` and parts of `games` need an elevated shell, and
+  `registry` runs elevated only when the session already is; otherwise it is
+  `not covered`. The skill never asks for elevation. Elevate only what is
+  needed: listings, the plan and every step that works without privilege run in
+  a normal session, and only the step that requires it runs elevated, in a
+  batch of its own, after which the elevated session ends. Before any admin
+  action, create a System Restore point (`Checkpoint-Computer`) and confirm
+  BitLocker state (`Get-BitLockerVolume`).
 - **Verify every effect.** System side effects (removing `hiberfil.sys` via
   `powercfg`, moving the pagefile, toggling services, `bcdedit`) and on-disk
   deletes can be silently suppressed by an agent sandbox. Check the free-space
   delta or attribute change after each operation; never trust a silent
   success. See `SKILL.md`, "Agent portability", for how each agent runs these.
-- **Deletion primitive:** `Invoke-SafeDelete`, the only way this skill deletes.
-  It needs `-Exempt` (the steps marked exempt) or a plan item
-  (`-Plan <plan> -ItemId <id>`, where the plan comes from `New-CleanupPlan`: one
-  line per path with size, last write and recovery class, hashed; the helper
-  refuses when the plan or an item changed, and the `irrecoverable` class never
-  executes in this version). Without either it answers `NO-PLAN` and deletes
-  nothing. Before every deletion it runs the denial core (`Test-DenyPath`): other
+- **Deletion primitive:** `Invoke-SafeDelete`, the only way this skill deletes
+  a path. The full call is
+  `Invoke-SafeDelete -Path <path> -Plan <plan> -ItemId <id> -ExecutionLog <log> -Lot <lot>`
+  (`-Path` is mandatory and must be the item's path), where the plan comes from
+  `New-CleanupPlan`, schema 2: one item per path with size, last write,
+  recovery class and the owner's `decision`, plus the hashes of the code, the
+  config and the catalog. The helper refuses when the plan, a hash or an item
+  changed, when any item of the plan is still `pending`, when the item is not
+  `approved` or its `evidence_state` is not `ok`, and the `irrecoverable` class
+  never executes in this version. At the final stage add `-Stage5` and
+  `-ExpectedPlanSha256 <plan_sha256>`, plus `-RequireFrozenList` and the current
+  `-CurrentFrozenListSha256` when the plan carries a frozen list (`SETUP.md`,
+  section 12, is the end-to-end guide). Without a plan item or `-Exempt` it
+  answers `NO-PLAN` and deletes nothing. The plan signs integrity, never the
+  owner's approval: `decision` is filled only from the owner's answers (see
+  `SETUP.md`, section 11, for the schema). Unless `config.require_execution_log`
+  is `false`, `-ExecutionLog <log> -Lot <lot>` is required
+  (`references/execution-log.md`) or the helper answers `log-required`.
+  `-Exempt -CatalogId <id>` is the only path-based alternative to a plan item:
+  it deletes exactly the folder that a verified `exempt` catalog entry names,
+  never one of its children, and only for a path that `match_entries`
+  (`scripts/catalog.py`) returned as `candidate`, because the helper checks the
+  entry it is given and not the `neverTouch` entries around it; it also takes
+  `-ExecutionLog` and `-Lot` (`references/catalog.md`, "What `-Exempt`
+  requires"). A path that a program owns, or that a process holds open
+  (`config.in_use_guard`), is refused as `program-owned`, `in-use` or
+  `in-use-unknown`. Before every deletion it runs the denial core
+  (`Test-DenyPath`): other
   accounts' profiles, the profile root, system roots, `Windows\Installer`,
   `Package Cache`, `WindowsApps`, secret shapes, a live reparse point in the
   path and names with a trailing dot or space are refused as `PROTECTED`; the
@@ -38,26 +64,58 @@ scopes have their own files, `references/docker.md` and
   junction or symlink into its target (a link is removed as a link). Never use
   `cmd /c rd` (hangs, orphans `cmd`). If it reports `LEFT`, a handle holds the
   path. Rationale: `docs/design-notes.md`.
-- **Moving instead of deleting:** `Move-ToQuarantine` copies, verifies against an
-  inventory, writes a JSONL receipt and only then removes the origin; the
-  destination must be another volume (the same volume is refused), cloud
-  placeholders and secret-shaped files inside are refused, and
-  `Restore-Quarantine` reverses it from the receipt.
+- **Moving instead of deleting:** `Move-ToQuarantine -Path <path>
+  -QuarantineRoot <root> -PlanItem <item> -Plan <plan> -ExecutionLog <log>
+  -Lot <lot>` takes an approved `move` plan item of recovery `quarantine`, with
+  the same hash, frozen-list, token and execution-log checks as the delete
+  helper (it computes the provenance hashes itself). Before copying it applies
+  the same denial core (`.git`, `node_modules`, protected paths and the rest),
+  the program-owner check and the handle guard (`in-use`). The item's
+  `destination` must equal `-QuarantineRoot` exactly: an existing folder on
+  another volume (the same volume is refused), never under a cloud-sync root.
+  It copies into `<root>\items\<plan prefix>_<id>\`, verifies against an
+  inventory, writes a JSONL receipt in `<root>\receipts\` and only then removes
+  the origin; cloud placeholders and secret-shaped files inside are refused.
+  `Invoke-QuarantineBatch` runs every `move` item of a plan in order and stops
+  at the first item that is not `ok`. `Restore-Quarantine -ReceiptPath <receipt>`
+  copies the tree back from the receipt, then removes the quarantine copy; it
+  writes nothing to the execution log. `Remove-Quarantine -ReceiptPath
+  <receipt> -ValidationDone -Plan <plan> -ExpectedPlanSha256 <token>
+  -ExecutionLog <log> -Lot <lot>` deletes a copy only when it was moved with
+  `-RetentionClass operational -RetentionDays <n>` and the days elapsed (the
+  default `one-time-work` is refused as `retention-class-never-expires`); it
+  needs the same plan file whose hash the receipt recorded and the item still
+  `approved`, so keep that file.
 - **Closed action list (every scope):** the only destructive actions are the
-  helper to delete or move; `git branch -d` (and the `-D` exception of
-  `references/projects.md`, step 5b) after the predicate and a verified bundle;
-  `docker rmi` and `docker volume rm` for identifiers of an approved plan;
-  `docker builder prune` with an age filter and a before-and-after report; and
-  the registry removal of Phase 11. Anything else that deletes, rewrites
-  permissions or ownership, wipes free space, prunes collectively or stops a
-  virtualization service is outside the list and is never run, however a
-  reference or a tool suggests it; `SKILL.md` names the excluded commands.
+  delete helper for a path (`delete`) and for a folder that is already empty,
+  only through an item of its own (`empty-dir-delete`); `Move-ToQuarantine`
+  (`move`), with `Remove-Quarantine` for an expired `operational` copy through
+  the same plan; the local `git update-ref -d` bound to the approved OID
+  (`git-update-ref-delete`) and the lease-pinned `git push <remote> --delete`
+  (`git-push-delete`), only through `git_predicates.py delete` after the
+  predicate and a verified bundle (the manual `-D` exception stays as written
+  in `references/projects.md`, step 5b); a typed `git branch -d`
+  (`git-branch-delete`) is a manual action of the user that no helper runs;
+  `docker rmi <id>` (`docker-rmi`), `docker volume rm <id>`
+  (`docker-volume-rm`), the age-filtered `docker builder prune`
+  (`docker-builder-prune`), the registry removal of Phase 11
+  (`registry-delete`) and one scheduled task whose executable is gone
+  (`task-delete`), each only through its `Invoke-Planned*` executor in
+  `scripts/executors.ps1`, which is dot-sourced on its own
+  (`. "<skill-dir>/scripts/executors.ps1"`; `cleanup_helpers.ps1` does not load
+  it). Anything else that deletes, rewrites permissions or ownership, wipes
+  free space, prunes collectively or stops a virtualization service is outside
+  the list and is never run, however a reference or a tool suggests it;
+  `SKILL.md` names the excluded commands.
 - **Locked paths** ("Access denied" on rename, move or delete): almost always
-  an open handle, not permissions. Confirm by renaming a sibling temp dir.
-  `Get-PathLocker <path>` lists the holders. Usual suspects, all respawning on
-  demand so `Stop-Process` plus retry is safe: a git status-cache daemon, the
-  shell (an open Explorer window), IDE language-server file watchers, and the
-  OS package-manager service.
+  an open handle, not permissions. `Get-PathLocker <path>` lists the holders
+  (the same scan is the delete helper's handle guard, which can miss writers
+  that use certain access masks; the operating system still refuses to delete
+  a file that is open without delete sharing). Report the holder (a git
+  status-cache daemon, an open Explorer window, an IDE file watcher and the OS
+  package-manager service are the usual ones) and ask the user to close it
+  themselves. Never end a process, never take the path over and never retry
+  with a bypass: the item stays in the report as locked.
 - **Measurement:** report recovery via free-space delta (`Measure-Recovery`),
   not a recursive pre-scan on the HDD tier.
 - **"Installed" = physical file + appmanifest**, never the registry or Steam VDF.
@@ -76,25 +134,32 @@ active working dir; skip when `config.scratch_root` is unset. SRU and usage
 reports: report-only. Every deletion list goes through the R rule.
 
 Admin tiering (elevated, restore point first) is skipped when
-`config.spillover_drive` is `null`. Otherwise, each change confirmed
-separately: `powercfg -h off`, then verify `hiberfil.sys` is gone; relocate
-the pagefile to `config.spillover_drive` (`AutomaticManagedPagefile=$false`,
-`PagingFiles` = `<drive>:\pagefile.sys 0 0`); ensure crash dump is
-small/minidump (`CrashDumpEnabled=3`). The pagefile move frees space only
-after reboot.
+`config.spillover_drive` is `null`. These are system configuration changes,
+not deletions, and they sit outside the closed list of destructive actions:
+each one is confirmed on its own, never batched, and when the session is not
+elevated the skill hands the user the exact command to run in an elevated
+terminal instead of running it. The changes: `powercfg -h off`, then verify
+`hiberfil.sys` is gone; relocate the pagefile to `config.spillover_drive`
+(`AutomaticManagedPagefile=$false`, `PagingFiles` = `<drive>:\pagefile.sys 0 0`);
+ensure crash dump is small/minidump (`CrashDumpEnabled=3`). The pagefile move
+frees space only after reboot.
 
-**Orphan user profiles (`C:\Users`):** stale `defaultuser*` folders and
-incrementing `TEMP.Font Driver Host.NNN` / `UMFD-0.*` folders. Cross-check
-each against `HKLM\...\ProfileList` (`ProfileImagePath`). A registered but
-stale profile needs both its ProfileList key (by SID) and the folder removed:
-`reg export` ProfileList first, R rule per profile. Never touch `All Users`,
-`Default User`, `Default`, `Public`, profiles loaded under `HKEY_USERS`, or
-disabled but live system accounts with scheduled tasks bound to their SID.
+**Orphan user profiles (`C:\Users`), report-only:** stale `defaultuser*`
+folders and incrementing `TEMP.Font Driver Host.NNN` / `UMFD-0.*` folders.
+Cross-check each against `HKLM\...\ProfileList` (`ProfileImagePath`) and report
+the folder, its size and whether a profile key points at it. Nothing is removed:
+the denial core refuses another account's profile folder (`other-profile`) and
+the registry executor always refuses `ProfileList`, so a stale profile is a
+manual action of the user (through the operating system's own profile
+management). Never touch `All Users`, `Default User`, `Default`, `Public`,
+profiles loaded under `HKEY_USERS`, or disabled but live system accounts with
+scheduled tasks bound to their SID.
 
 ## Phase 5: `dev-caches`
 
-Regenerable dev caches (exempt from the R rule when the owning tool is not
-running): pip, npm `_cacache`/`_npx`, yarn/pnpm store, NuGet, Gradle, Maven,
+Regenerable dev caches (exempt from the R rule only when the owning tool is not
+running and the catalog has a verified `exempt` entry for the folder, see
+`references/catalog.md`; otherwise a plan item): pip, npm `_cacache`/`_npx`, yarn/pnpm store, NuGet, Gradle, Maven,
 Cargo, Go module cache, Cypress, Playwright (`ms-playwright`), `.sonarlint`,
 `.cache` subdirs. Also in this phase, each only when its owner is not running
 and its path is not one a package manager reports as its own store:
@@ -120,13 +185,15 @@ virtual-environment folder owned by a tool such as a dependency manager) are
 `review`, never exempt. Docker is not handled in this phase: it belongs to the
 `docker` scope, which removes by identifier and never with a collective prune.
 
-Relocation needs the R rule and a configured target: with
-`config.spillover_drive`, set user-scope `NUGET_PACKAGES`, `GRADLE_USER_HOME`,
+Relocation is a manual action of the user: no helper moves a cache, sets an
+environment variable or creates a junction. The skill reports the cache sizes
+and prints the exact steps for a configured target: with
+`config.spillover_drive`, user-scope `NUGET_PACKAGES`, `GRADLE_USER_HOME`,
 `CYPRESS_CACHE_FOLDER`, `PLAYWRIGHT_BROWSERS_PATH` there; with
-`config.cold_storage_root`, set `PIP_CACHE_DIR` there. For per-version caches
-prefer a directory junction of the cache root over app-specific config keys.
-Docker Desktop's WSL2 data disk: move `...\Docker\wsl\disk` and junction it
-back.
+`config.cold_storage_root`, `PIP_CACHE_DIR` there. For per-version caches a
+directory junction of the cache root is simpler than app-specific config keys.
+The user runs those steps; the skill never runs them. The Docker data disk is
+not relocated at all (see `references/docker.md`, step 5).
 
 ## Phase 6: `appdata`
 
@@ -216,7 +283,8 @@ with status `verified`; a `draft` or stale entry is reported, not a candidate.
 A match becomes a candidate only when every file in it is older than the entry's
 `minAgeDays`, the owning program is not running (`ownerCheck`), nothing was
 unreadable and no link sits inside. Candidates go to the plan and the R rule
-(entries marked `exempt` appear in the summary and use `-Exempt`). A candidate
+(entries marked `exempt` appear in the summary and use `-Exempt -CatalogId <id>`;
+the catalog id is also recorded as `catalog_id` in the plan item). A candidate
 whose evidence is `unknown` is a question for the user, per `discovery.md`.
 
 ## Phase 7: `games`
@@ -237,47 +305,89 @@ report and skip; never operate on placeholder files. Roots come from
 `$env:OneDriveConsumer` when present.
 
 Analyze from a metadata snapshot CSV (`Get-ChildItem -Recurse | Export-Csv`
-of FullName, Length, Attributes) so nothing hydrates. Candidate duplicates are
-same relative name and size; confirm byte identity with
+of FullName, Length, Attributes) so nothing hydrates. The CSV is written into
+the report or work folder, never inside a target or a cloud-sync root.
+Candidate duplicates are same relative name and size; confirm byte identity with
 `"$SKILLS_PYTHON" "<skill-dir>/scripts/dedup_sha256.py"` and only when both
 copies are local (`Offline` absent). Delete redundant copies locally with
 `Invoke-SafeDelete` through plan items while the client runs, so they go to the
-cloud Recycle Bin, in batches under the R rule, verifying sync after each. Dehydration
-(`attrib +U -P`) on cold, already-uploaded files, R rule per batch.
+cloud Recycle Bin, in batches under the R rule, verifying sync after each.
+Dehydration (`attrib +U -P`) of cold, already-uploaded files is a manual action
+of the user: the skill reports the candidates and their sizes and never runs it.
 
 ## Phase 9: `cold-storage`
 
 If `config.cold_storage_root` is unavailable, abort with a clear message;
-never fall back to another drive. Move cold data to the cold tier and
-dehydrate it if it lives in a cloud-sync folder. Compress only
-text/code/datasets/cold saves, never video, images or archives; measure
-compressibility first. Preserve structure and write a manifest of what moved.
-R rule per batch.
+never fall back to another drive. Cold data moves to the cold tier only as
+`move` plan items executed by `Move-ToQuarantine` (or `Invoke-QuarantineBatch`),
+with a quarantine root under `config.cold_storage_root` on another volume and
+outside every cloud-sync root. The inventory and the JSONL receipt are the
+manifest of what moved, and `Restore-Quarantine` is the way back. R rule per
+batch. Dehydrating moved data and compressing text, code, datasets or cold
+saves are manual actions of the user (never video, images or archives; measure
+compressibility first): the skill reports the candidates and their sizes and
+runs neither.
 
 ## Phase 10: `empty-folders`
 
 `Remove-EmptyFolders` over the requested roots (ask for the roots; there is no
-default). It skips reparse points, redirected Known Folders, app install
-roots, active game dirs and protected paths, deepest first. Exempt once the
-user has named the roots.
+default) only lists candidates, deepest first, each with the action
+`empty-dir-delete`; it deletes nothing. It skips reparse points, redirected
+Known Folders, app install roots, active game dirs and protected paths. The list
+follows the R rule: build a plan with one `empty-dir-delete` item per folder,
+show it, and remove a folder only through its approved item with
+`Invoke-SafeDelete -Path <folder> -Plan <plan> -ItemId <id> -ExecutionLog <log> -Lot <lot>`.
+The item is refused when the folder is no longer empty at execution time.
 
 ## Phase 11: `registry`
 
-Detection is report-only. The skill also removes a key, but only under the R
-rule, one key at a time, after its own export:
+Detection is report-only. The skill also removes a key, but only as a
+`registry-delete` plan item under the R rule, one key at a time, executed by
+`Invoke-PlannedRegistryDelete` (`scripts/executors.ps1`, dot-sourced on its
+own), never by a typed command:
 
-1. Back up first (`reg export` of the exact key to a file outside the target,
-   `bcdedit /export` for BCD) and confirm the export file exists and is not
-   empty.
-2. Detect Uninstall entries whose quote-stripped `InstallLocation` is missing,
-   Run/RunOnce pointing to a missing exe, broken App Paths, orphan BCD entries
-   (delete the osloader and its device options entry together), and orphan
+1. Detect Uninstall entries whose quote-stripped `InstallLocation` is missing,
+   Run/RunOnce values pointing to a missing exe, broken App Paths, and orphan
    `Software\<vendor>` keys left by an app removed earlier in the same run.
-3. Present each finding with its key, value data and the export path, and ask
-   for approval of that single key. Removal is `reg delete <key> /f` of exactly
-   the approved key, never a parent, never a wildcard, and never a batch.
-4. Verify the key is gone and note the export path in the report, which is how
-   the key is restored (`reg import`).
+   Report each finding with its key and value data. Orphan BCD entries are
+   report-only: there is no plan action for them and the user handles them.
+2. Back up first: `reg export` the exact key to a file outside the target, read
+   it back as text and compute its hash with
+   `Get-RegistryExportSha256 -Text ([IO.File]::ReadAllText(<export file>))`.
+   Confirm the export exists and is not empty.
+3. Ask for approval of that single key. The approval is one `registry-delete`
+   item whose `path` is the key (hive first, for example
+   `HKCU\Software\<vendor>`), whose `approved_identity` is
+   `<key>|<export hash>` and whose `decision` is the owner's answer for that one
+   key. Build one plan per lot after the answers, and pass the plan's
+   `plan_sha256` as `-ExpectedPlanSha256` (`SETUP.md`, section 12).
+4. `Invoke-PlannedRegistryDelete -Plan <plan> -ItemId <id> -ExecutionLog <log>
+   -ExpectedPlanSha256 <token>` refuses a plan with a pending item or a changed
+   hash, then runs its own `reg export` of the key into the run's log folder and
+   compares the hash with the approved one (a key that changed since the
+   approval is refused). Only then it runs `reg delete <key> /f` for exactly
+   that key, never a parent, never a wildcard and never a batch, and a
+   `reg query` verifies that the key is gone. The result has `Status`
+   (`removed`, `refused`, `failed` or `unknown`) and `Reason`, and the log gets
+   an `attempt` and a `result` line with the action name `registry-remove`.
+5. The saved export is how the key is restored (`reg import`); note its path in
+   the report.
+
+The executor allows only one level directly under `HKCU\Software\<vendor>` and
+under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall` unless
+`config.registry_delete_allow` replaces that list (`SETUP.md`). It always
+refuses hives other than `HKCU` and `HKLM`, keys shallower than three segments,
+`HKLM\SYSTEM`, services and drivers, `ProfileList`, runtime registrations and
+the machine-wide Windows policy, `Run` and installer locations.
+
+Scheduled tasks whose executable no longer exists are removed the same way: a
+`task-delete` item whose `path` is `\<folder>\<task name>` and whose
+`approved_identity` is `Get-TaskXmlSha256 -Text <Export-ScheduledTask output>`,
+executed by `Invoke-PlannedTaskDelete`. The executor refuses a task under
+`\Microsoft\`, a task with any action whose executable still exists or cannot
+be resolved, and a task whose XML changed since the approval; it saves the XML
+into the run's log folder before it unregisters the task (log action
+`task-remove`).
 
 Never touch system, driver or runtime keys, and never anything under
 `HKLM\SYSTEM`, the Windows or driver stores, or a runtime's registration. Never

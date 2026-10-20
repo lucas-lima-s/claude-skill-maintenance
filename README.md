@@ -23,11 +23,14 @@ in this repository.
 ## Scopes
 
 `/maintenance <scope>` runs one scope. With no scope it runs nothing: it lists
-the scopes and asks. `all` runs only the non-destructive-by-default set and
-asks for confirmation first; `projects`, `branches`, `worktrees`, `docker`,
-`system`, `onedrive`, `registry`, `organize`, `update-tools` and `optimize`
-must be named explicitly. `/maintenance report` is a dry run of every scope: it
-lists what each one would do, with sizes and ages, and changes nothing.
+the scopes and asks. `all` runs the scopes marked in `SKILL.md` (`claude`,
+`agents`, `checks`, `dev-caches`, `appdata`, `app-residue`, `games`,
+`cold-storage` and `empty-folders`) after one confirmation of that list; it is
+destructive, and every batch still needs its own confirmation. `projects`,
+`branches`, `worktrees`, `docker`, `system`, `onedrive`, `registry`,
+`organize`, `update-tools`, `optimize` and `report` must be named explicitly.
+`/maintenance report` is a dry run of every scope: it lists what each one would
+do, with sizes and ages, and deletes and plans nothing.
 
 Suggested cadence, by hand (there is no scheduler): `report` monthly and `all`
 quarterly.
@@ -44,13 +47,13 @@ quarterly.
 | `dev-caches` | `dev`, `caches` | Relocatable dev tool caches + relocation env vars |
 | `appdata` | `app` | Orphan AppData of uninstalled apps/games, decided by a cross-check of every owner source |
 | `app-residue` | `residue`, `app-cache` | Catalog-driven caches, logs and old installers of installed apps (Chromium and Electron families, updaters) |
-| `docker` | `containers` | Images, volumes and build cache by identifier from an approved list, never a collective prune; outside `all` |
+| `docker` | `containers` | Images, volumes and build cache by identifier from an approved plan, never a collective prune; outside `all` |
 | `games` | `game`, `steam` | Orphan game depots, mod-manager residue, unregistered installs |
-| `onedrive` | `od`, `cloud` | Intra-cloud-sync dedup (SHA-256, batched recycle) + dehydration |
-| `cold-storage` | `cold`, `archive` | Archive/dehydrate/compress cold compressible data only |
-| `empty-folders` | `empty` | Remove empty dirs (reparse/Known-Folder/app-root safe) |
-| `registry` | `reg`, `bcd` | Orphan registry/BCD keys (export first, one key at a time, confirmed; never system, driver or runtime keys) |
-| `organize` | `organizar`, `tiering`, `dedup` | Dedup + reorganize + tier moves, batch-confirmed, with undo |
+| `onedrive` | `od`, `cloud` | Intra-cloud-sync dedup (SHA-256, batched recycle); dehydration is listed for you to do |
+| `cold-storage` | `cold`, `archive` | Moves cold data to another volume through quarantine items with a receipt; compression and dehydration are listed for you to do |
+| `empty-folders` | `empty` | Lists empty dirs (reparse/Known-Folder/app-root safe); each one is removed through its own plan item |
+| `registry` | `reg`, `bcd` | Orphan registry keys and scheduled tasks (export first, one item at a time, confirmed; never system, driver or runtime keys); BCD entries are report-only |
+| `organize` | `organizar`, `tiering`, `dedup` | Dedup deletions and quarantine moves from an approved plan; junctions and relocation are listed for you to do |
 | `update-tools` | `update`, `tools`, `atualizar` | `git pull --ff-only` on git-backed skills + configured tool version checks |
 | `optimize` | `optimise`, `trim` | Trim an SSD or defragment a hard disk, only on volumes that changed in the round; opt-in, outside `all` |
 | `report` | `dry-run`, `survey` | Dry run of every scope with an auditable line per candidate; deletes nothing |
@@ -60,30 +63,55 @@ lives in `references/<scope>.md`.
 
 ## Safety model
 
-- **Confirm per batch.** Every destructive operation (delete, move to cold
-  storage, dehydrate, branch deletion) shows what will be affected and its
-  total size, and requires explicit confirmation before it runs. The only
-  exemptions are regenerable caches and age-guarded transient state, listed
-  explicitly in `SKILL.md`.
+- **Confirm per batch.** Every destructive operation (delete, move to another
+  volume, branch deletion) shows what will be affected and its total size, and
+  requires explicit confirmation before it runs. The only exemption is the
+  delete of the exact folder a verified `exempt` catalog entry names
+  (`SKILL.md`).
 - **Git work is never discarded.** No `git clean`, no `git gc`, no reflog
   expiry, no worktree changes. A branch is deleted only when a predicate proves
-  it merged, after a verified `git bundle`. There is one exception to the ban on
-  forced deletion, in these exact words:
+  it merged, from an approved plan, after a verified `git bundle`, with the
+  OID-pinned `git update-ref -d refs/heads/<name> <oid>` run by
+  `git_predicates.py delete`; a remote branch goes with
+  `git push <remote> --delete ... --force-with-lease=<ref>:<oid>`. A typed
+  `git branch -d` stays a manual action of the user. There is one exception to
+  the ban on forced deletion, in these exact words:
 
-git branch -D is allowed only in the squash-merge section of projects.md, after a verified git bundle, rules 1 to 3 and the R rule.
+  git branch -D is allowed only in the squash-merge section of projects.md, after a verified git bundle, rules 1 to 3 and the R rule.
+
+  The skill and its helper never type it; it stays a manual action of the user.
 
 - **A fixed denial core.** The delete helper refuses other accounts' profiles,
   the profile root, system roots, `Windows\Installer`, `Package Cache`,
   `WindowsApps`, secret-shaped names and live links on the path. The config only
   adds protections; it cannot remove one.
-- **A closed list of actions.** Only the helper (delete or move), `git branch -d`,
-  `docker rmi` and `docker volume rm` by identifier, an age-filtered
-  `docker builder prune` and single-key registry removal are ever run.
+- **A closed list of actions.** Only these are ever run, one plan action each:
+  the helper's delete and move (and the removal of an expired quarantine copy),
+  a delete of a folder that is already empty (only through its own
+  `empty-dir-delete` item), the OID-pinned `git update-ref -d`, the lease-pinned
+  `git push <remote> --delete`, `docker rmi <id>`, `docker volume rm <id>`, an
+  age-filtered `docker builder prune`, single-key registry removal after its
+  own export and one scheduled task whose executable is gone. A typed
+  `git branch -d` is recorded by `git-branch-delete` but run by the user only.
+  A test checks that the list, the plan code, the executors and `SKILL.md`
+  agree.
+- **The plan signs integrity, not approval.** Plans (schema 2) carry the hashes
+  of the code, the config and the catalog, and each item has a `decision`
+  (`approved`, `rejected`, `pending`) that is filled from the owner's answers,
+  never from the agent's recommendation. The owner confirms the plan's hash and
+  the helpers refuse a different one. Every batch is also written to an
+  append-only execution log that is required by default.
+- **Least privilege.** The skill does not pre-authorize `Bash` or `PowerShell`.
+  The simulation (`report`) runs in a normal session and its only side effects
+  are a fetch without prune, a throwaway clone outside every target, and the
+  files in its report folder; elevation is kept for the few steps that need it,
+  in a session you already opened, in separate batches (`SETUP.md`, section 10).
 - **A program is never a candidate.** Anything with an uninstall entry, a
   service or a running process stays; only its regenerable artifacts can go.
-- **Doubt becomes a question.** The skill asks about every uncertain candidate
-  and refuses to execute while one has no decision. A scope that cannot run (no
-  Docker, no administrator rights) is reported as not covered, never as empty.
+- **Doubt becomes a question.** The skill asks about every uncertain candidate;
+  a plan with an undecided item is refused whole, and only `approved` items
+  run. A scope that cannot run (no Docker, no administrator rights) is
+  reported as not covered, never as empty.
 - **Links are removed as links.** Skill roots full of symlinks are reported,
   not swept; a broken link is removed with a non-recursive delete.
 - **Missing directory means skip, never create.** A scope never manufactures
@@ -122,10 +150,17 @@ cp config/maintenance.example.json config/maintenance.json
   "worktree_roots": [],
   "live_session_guard": {"window_seconds": 900},
   "docker_keep_images": [],
+  "registry_delete_allow": null,
   "stale_owner_days": 30,
   "catalog_path": "config/catalog.json",
   "catalog_local_path": "config/catalog.local.json",
   "defrag_threshold_percent": 10,
+  "require_execution_log": true,
+  "in_use_guard": true,
+  "in_use_max_pending": 64,
+  "in_use_budget_seconds": 60,
+  "in_use_cache_seconds": 60,
+  "in_use_probe_max_files": 200,
   "protected_paths": [],
   "protected_patterns": [],
   "root_junk_names": ["$Windows.~WS", "OneDriveTemp", "Symbols", "Config.Msi", "found.000", "msdownld.tmp", "DumpStack.log.tmp", "TMP*.tmp"],
@@ -152,25 +187,30 @@ unset.
 
 Everything destructive routes through a handful of PowerShell functions in
 `scripts/cleanup_helpers.ps1`, which loads the denial core, the plan, the
-measurement and the quarantine modules next to it:
+measurement, the log and the quarantine modules next to it; dot-source
+`scripts/executors.ps1` instead to get all of them plus the executors.
+`SETUP.md`, section 12, walks through a first batch from `report` to the log:
 
 | Function | Purpose |
 |---|---|
 | `Import-MaintenanceConfig` / `Get-MaintenanceConfig` | Load `config/maintenance.json` (returns `$null`, meaning not configured, when it is missing) and merge its protections into the active set |
 | `Test-DenyPath` / `Test-ProtectedPath` | Check a path against the fixed denial core, the technical baseline plus your configured protections |
 | `Get-PathState` | `present`, `absent`, `denied` or `unknown`: access denied is doubt, never an empty folder |
-| `New-CleanupPlan` / `Test-CleanupPlan` | A hashed plan of the approved list; the delete helper refuses a plan or an item that changed |
-| `Invoke-SafeDelete` | The only delete: needs a plan item (or `-Exempt` for regenerable caches), runs the denial core, removes a link as a link and never follows a junction |
-| `Move-ToQuarantine` / `Restore-Quarantine` | Cross-volume move with an inventory and a JSONL receipt; the same volume is refused |
+| `New-CleanupPlan` / `Test-CleanupPlan` | A hashed plan (schema 2) of the owner's decisions, with code, config and catalog hashes; the helpers refuse a plan, a hash or an item that changed, and an item that is not `approved` |
+| `Invoke-SafeDelete` | The only delete: needs an approved plan item (or `-Exempt` with a verified catalog entry for regenerable caches), runs the denial core, the program-owner check and the handle guard, removes a link as a link and never follows a junction |
+| `Move-ToQuarantine` / `Restore-Quarantine` / `Remove-Quarantine` | Cross-volume move with the same guards, an inventory and a JSONL receipt; the same volume is refused; an expired `operational` copy is removed only through its plan, token and log |
+| `Invoke-PlannedDockerRmi` / `Invoke-PlannedDockerVolumeRm` / `Invoke-PlannedDockerBuilderPrune` / `Invoke-PlannedRegistryDelete` / `Invoke-PlannedTaskDelete` | The executors of the actions that have no path (`scripts/executors.ps1`): each checks the approved identity against the live state, writes the attempt and result to the log and runs one fixed command |
+| `New-ExecutionLog` / `Test-BatchShouldStop` | Append-only, write-ahead log of every item; a failure or an unsettled attempt stops the batch, and the log is required by default |
 | `Get-AllocatedSize` / `Measure-FreeSpace` | Allocated size, free-space window and a contamination alert when the real change disagrees with what was deleted |
-| `Measure-Recovery` | Report free-space delta across drives around a scriptblock |
-| `Remove-EmptyFolders` | Deepest-first empty-directory sweep, skipping protected/reparse paths and anything it cannot verify |
+| `Measure-Recovery` | Report free-space delta across drives around the scriptblock it is given, which may itself be destructive |
+| `Remove-EmptyFolders` | Lists empty-directory candidates, deepest first, skipping protected/reparse paths and anything it cannot verify; it deletes nothing, and each folder goes through its own `empty-dir-delete` plan item |
 | `Get-CloudOnlyState` | Count cloud-only vs. local files under a path (by the `Offline` attribute) |
-| `Get-PathLocker` | Find which process holds a path open, when a delete/rename reports it's still there |
+| `Get-PathLocker` | Find which process holds a path open, when a delete/rename reports it's still there; the delete helper uses the same scan as its handle guard, which cannot see every writer |
 
 See `docs/design-notes.md` for why the trickier two (`Invoke-SafeDelete`'s
 fallback and `Get-PathLocker`'s handle-table walk) exist and why the obvious
-simpler approach for each doesn't work.
+simpler approach for each doesn't work, and for the known limitations and
+residual risks.
 
 ## `dedup_sha256.py`
 

@@ -25,8 +25,32 @@ $data = Get-Content -Raw -LiteralPath $env:CLEANUP_TEST_DATA -Encoding UTF8 | Co
 . (Join-Path $env:CLEANUP_SCRIPTS 'plan.ps1')
 $fixedTime = [datetime]::SpecifyKind([datetime]'2026-10-20T10:00:00', [System.DateTimeKind]::Utc)
 function Get-Verdict($ItemId, $Extra = @()) {
-    $v = Test-PlanItemExecutable -Plan $data.plan -ItemId $ItemId -ExtraDeny $Extra
+    $v = Test-PlanItemExecutable -Plan $data.plan -ItemId $ItemId -ExtraDeny $Extra -SyncRoots @()
     [ordered]@{ ok = $v.Ok; reason = $v.Reason }
+}
+function Add-Approval([hashtable]$Item) {
+    $defaults = @{
+        decision       = 'approved'
+        decided_by     = 'reviewer'
+        decided_utc    = '2026-10-20T10:00:00.0000000Z'
+        evidence_state = 'ok'
+    }
+    foreach ($key in $defaults.Keys) { if (-not $Item.ContainsKey($key)) { $Item[$key] = $defaults[$key] } }
+    $Item
+}
+function New-TestPlan {
+    param($Path, $Items, [hashtable]$Extra = @{})
+    $call = @{
+        Path = $Path
+        Items = @($Items | ForEach-Object { Add-Approval $_ })
+        CodeSha256 = ('a' * 64)
+        ConfigSha256 = ('b' * 64)
+        CatalogSha256 = ('c' * 64)
+        CreatedUtc = $fixedTime
+        SyncRoots = @()
+    }
+    foreach ($key in $Extra.Keys) { $call[$key] = $Extra[$key] }
+    New-CleanupPlan @call
 }
 """
 
@@ -75,6 +99,33 @@ def seal(plan: dict) -> dict:
     return plan
 
 
+def forged_item(item_id: str, path: str, kind: str, **overrides) -> dict:
+    item = {
+        "id": item_id,
+        "path": path,
+        "kind": kind,
+        "action": "delete",
+        "bytes": 0,
+        "mtime_utc": "2026-10-20T10:00:00.0000000Z",
+        "recovery": "regenerable",
+        "catalog_id": None,
+        "rule": None,
+        "backup": None,
+        "destination": None,
+        "approved_identity": None,
+        "decision": "approved",
+        "decided_by": "reviewer",
+        "decided_utc": "2026-10-20T10:00:00.0000000Z",
+        "evidence_state": "ok",
+        "links_inside": 0,
+        "secret_shaped": 0,
+        "protected_count": 0,
+        "unverifiable": 0,
+    }
+    item.update(overrides)
+    return item
+
+
 @pytest.fixture
 def arena(tmp_path):
     base = tmp_path.resolve()
@@ -103,6 +154,7 @@ def arena(tmp_path):
 
 def basic_data(arena: dict, **extra) -> dict:
     data = {
+        "base": str(arena["base"]),
         "plan": str(arena["plan"]),
         "file": str(arena["file"]),
         "second": str(arena["second"]),
@@ -123,13 +175,17 @@ $items = @(
     @{ id = 'd1'; path = $data.tree; action = 'delete'; recovery = 'recoverable'; backup = 'bundle-1' },
     @{ id = 'u1'; path = $data.unicode; action = 'delete'; recovery = 'regenerable' }
 )
-$null = New-CleanupPlan -Path $data.plan -Items $items -CodeSha256 $data.sha_a -ConfigSha256 $data.sha_b `
-    -CatalogSha256 $data.sha_c -CreatedUtc $fixedTime
+$extra = __EXTRA__
+$null = New-TestPlan -Path $data.plan -Items $items -Extra $extra
 """
 
 
+def create_standard_body(extra: str = "@{}") -> str:
+    return CREATE_STANDARD.replace("__EXTRA__", extra)
+
+
 def create_standard_plan(arena: dict) -> dict:
-    run_ps(arena["scratch"], CREATE_STANDARD + "\n'null'", basic_data(arena))
+    run_ps(arena["scratch"], create_standard_body() + "\n'null'", basic_data(arena))
     return json.loads(arena["plan"].read_text(encoding="utf-8"))
 
 
@@ -152,6 +208,8 @@ def test_plan_hash_is_stable_and_matches_independent_computation(arena):
     assert by_id["f1"]["rule"] == "cache-rule"
     assert by_id["f1"]["catalog_id"] == "cat-1"
     assert by_id["d1"]["backup"] == "bundle-1"
+    assert first["version"] == 2
+    assert first["frozen_list_sha256"] is None
     assert set(by_id["f1"]) == {
         "id",
         "path",
@@ -165,18 +223,30 @@ def test_plan_hash_is_stable_and_matches_independent_computation(arena):
         "backup",
         "destination",
         "approved_identity",
+        "decision",
+        "decided_by",
+        "decided_utc",
+        "evidence_state",
+        "links_inside",
+        "secret_shaped",
+        "protected_count",
+        "unverifiable",
     }
+    assert by_id["f1"]["decision"] == "approved"
+    assert by_id["f1"]["decided_utc"] == "2026-10-20T10:00:00.0000000Z"
+    assert by_id["d1"]["protected_count"] == 0
+    assert by_id["d1"]["links_inside"] == 0
 
 
 @needs_windows
 def test_hash_changes_when_any_input_changes(arena):
     baseline = create_standard_plan(arena)["plan_sha256"]
     arena["plan"].unlink()
-    body = CREATE_STANDARD.replace("-CreatedUtc $fixedTime", "-CreatedUtc $fixedTime.AddSeconds(1)")
+    body = create_standard_body("@{ CreatedUtc = $fixedTime.AddSeconds(1) }")
     run_ps(arena["scratch"], body + "\n'null'", basic_data(arena))
     changed_time = json.loads(arena["plan"].read_text(encoding="utf-8"))["plan_sha256"]
     arena["plan"].unlink()
-    body = CREATE_STANDARD.replace("$data.sha_c", "$data.sha_a")
+    body = create_standard_body("@{ CatalogSha256 = ('a' * 64) }")
     run_ps(arena["scratch"], body + "\n'null'", basic_data(arena))
     changed_catalog = json.loads(arena["plan"].read_text(encoding="utf-8"))["plan_sha256"]
     assert len({baseline, changed_time, changed_catalog}) == 3
@@ -215,7 +285,11 @@ def test_tampering_with_the_plan_is_detected(arena):
     add("code_hash", lambda p: p["hashes"].__setitem__("code_sha256", "d" * 64))
     add("created", lambda p: p.__setitem__("created_utc", "2026-10-21T10:00:00.0000000Z"))
     add("declared_hash", lambda p: p.__setitem__("plan_sha256", "0" * 64))
-    add("version", lambda p: p.__setitem__("version", 2))
+    add("version", lambda p: p.__setitem__("version", 1))
+    add("decision", lambda p: p["items"][0].__setitem__("decision", "rejected"))
+    add("evidence", lambda p: p["items"][0].__setitem__("evidence_state", "unknown"))
+    add("frozen", lambda p: p.__setitem__("frozen_list_sha256", "e" * 64))
+    add("links", lambda p: p["items"][1].__setitem__("links_inside", 1))
     add("extra_field", lambda p: p.__setitem__("note", "x"))
     add("bad_recovery", lambda p: p["items"][0].__setitem__("recovery", "whatever"))
     add("bad_action", lambda p: p["items"][0].__setitem__("action", "git-clean"))
@@ -239,6 +313,8 @@ def test_tampering_with_the_plan_is_detected(arena):
     for name in ("bytes", "mtime", "path", "recovery", "action", "rule", "destination", "drop_item"):
         assert out[name] == {"valid": False, "reason": "plan-hash-mismatch"}, name
     for name in ("reorder_items", "code_hash", "created", "declared_hash"):
+        assert out[name] == {"valid": False, "reason": "plan-hash-mismatch"}, name
+    for name in ("decision", "evidence", "frozen", "links"):
         assert out[name] == {"valid": False, "reason": "plan-hash-mismatch"}, name
     assert out["version"]["reason"] == "version-unsupported"
     assert out["extra_field"]["reason"] == "unknown-field:note"
@@ -311,11 +387,14 @@ $items = @(
     @{ id = 'i1'; path = $data.file; action = 'delete'; recovery = 'irrecoverable' },
     @{ id = 'r1'; path = $data.second; action = 'delete'; recovery = 'regenerable' },
     @{ id = 'c1'; path = $data.tree; action = 'delete'; recovery = 'recoverable' },
-    @{ id = 'q1'; path = $data.unicode; action = 'move'; recovery = 'quarantine'; destination = 'quarantine-target' },
-    @{ id = 'n1'; path = 'image-id-0001'; action = 'docker-rmi'; recovery = 'regenerable'; bytes = 123 },
-    @{ id = 'n2'; path = 'feature/old'; action = 'git-branch-delete'; recovery = 'recoverable'; backup = 'bundle-2' }
+    @{ id = 'q1'; path = $data.unicode; action = 'move'; recovery = 'quarantine';
+       destination = (Join-Path $data.base 'quarantine-target') },
+    @{ id = 'n1'; path = 'image-id-0001'; action = 'docker-rmi'; recovery = 'regenerable'; bytes = 123;
+       approved_identity = ('sha256:' + ('a' * 64)) },
+    @{ id = 'n2'; path = 'feature/old'; action = 'git-branch-delete'; recovery = 'recoverable'; backup = 'bundle-2';
+       approved_identity = ('1' * 40) }
 )
-$null = New-CleanupPlan -Path $data.plan -Items $items -CodeSha256 $data.sha_a -CreatedUtc $fixedTime
+$null = New-TestPlan -Path $data.plan -Items $items
 $out = [ordered]@{}
 foreach ($id in 'i1', 'r1', 'c1', 'q1', 'n1', 'n2') { $out[$id] = Get-Verdict $id }
 try { $null = Assert-PlanItemUnchanged -Plan $data.plan -ItemId 'i1'; $out.assert_i1 = 'no throw' }
@@ -342,39 +421,11 @@ def test_denied_path_is_refused_again_at_execution(arena):
     secret = str(arena["work"] / ".ssh" / "id_x")
     plan = seal(
         {
-            "version": 1,
+            "version": 2,
             "created_utc": "2026-10-20T10:00:00.0000000Z",
-            "hashes": {"code_sha256": None, "config_sha256": None, "catalog_sha256": None},
-            "items": [
-                {
-                    "id": "p1",
-                    "path": home,
-                    "kind": "directory",
-                    "action": "delete",
-                    "bytes": 0,
-                    "mtime_utc": "2026-10-20T10:00:00.0000000Z",
-                    "recovery": "regenerable",
-                    "catalog_id": None,
-                    "rule": None,
-                    "backup": None,
-                    "destination": None,
-                    "approved_identity": None,
-                },
-                {
-                    "id": "p2",
-                    "path": secret,
-                    "kind": "file",
-                    "action": "delete",
-                    "bytes": 0,
-                    "mtime_utc": "2026-10-20T10:00:00.0000000Z",
-                    "recovery": "regenerable",
-                    "catalog_id": None,
-                    "rule": None,
-                    "backup": None,
-                    "destination": None,
-                    "approved_identity": None,
-                },
-            ],
+            "hashes": {"code_sha256": SHA_A, "config_sha256": SHA_B, "catalog_sha256": SHA_C},
+            "frozen_list_sha256": None,
+            "items": [forged_item("p1", home, "directory"), forged_item("p2", secret, "file")],
         }
     )
     arena["plan"].write_text(json.dumps(plan, indent=2), encoding="utf-8")
@@ -385,7 +436,7 @@ $out.profile = Get-Verdict 'p1'
 $out.secret = Get-Verdict 'p2'
 $data.plan = $data.standard
 $one = @(@{ id = 'f1'; path = $data.file; action = 'delete'; recovery = 'regenerable' })
-$null = New-CleanupPlan -Path $data.standard -Items $one -CreatedUtc $fixedTime
+$null = New-TestPlan -Path $data.standard -Items $one
 $out.allowed = Get-Verdict 'f1'
 $out.extra_deny = Get-Verdict 'f1' @($data.work)
 $out | ConvertTo-Json -Depth 3 -Compress
@@ -401,7 +452,7 @@ VALIDATION_SCRIPT = """
 function Try-Plan($Items, $Name, $Extra = @{}) {
     try {
         $target = Join-Path $data.scratch ($Name + '.json')
-        $null = New-CleanupPlan -Path $target -Items $Items -CreatedUtc $fixedTime @Extra
+        $null = New-TestPlan -Path $target -Items $Items -Extra $Extra
         return 'created'
     }
     catch { return $_.Exception.Message }
@@ -418,6 +469,8 @@ $out.unknown_field = Try-Plan @($withExtra) 'f'
 $out.absent = Try-Plan @(@{ id = 'a'; path = ($data.file + '.nope'); action = 'delete'; recovery = 'regenerable' }) 'g'
 $out.profile = Try-Plan @(@{ id = 'a'; path = $env:USERPROFILE; action = 'delete'; recovery = 'regenerable' }) 'h'
 $moveItem = @{ id = 'a'; path = $data.file; action = 'move'; recovery = 'quarantine' }
+$worktree = @{ id = 'a'; path = $data.file; action = 'git-worktree-remove'; recovery = 'regenerable' }
+$out.worktree_remove = Try-Plan @($worktree) 'w'
 $out.move_without_destination = Try-Plan @($moveItem) 'i'
 $out.bad_sha = Try-Plan @($good) 'j' @{ CodeSha256 = 'xyz' }
 $out.good = Try-Plan @($good) 'k'
@@ -427,6 +480,15 @@ $out.missing_path_field = Try-Plan @(@{ id = 'a'; action = 'delete'; recovery = 
 $out.auto_ids = Try-Plan @($good, @{ path = $data.second; action = 'delete'; recovery = 'regenerable' }) 'm'
 $autoPlan = Get-Content -Raw -LiteralPath (Join-Path $data.scratch 'm.json') | ConvertFrom-Json
 $out.auto_id_second = $autoPlan.items[1].id
+$task = @{ id = 't'; path = '\\Vendor\\Old'; action = 'task-delete'; recovery = 'recoverable' }
+$sha = ('c' * 64)
+$out.task_ok = Try-Plan @($task + @{ approved_identity = $sha }) 'n'
+$out.task_no_identity = Try-Plan @($task) 'o'
+$out.task_bad_identity = Try-Plan @($task + @{ approved_identity = 'abc' }) 'p'
+$removal = $task.Clone()
+$removal.action = 'task-remove'
+$removal.approved_identity = $sha
+$out.task_log_name = Try-Plan @($removal) 'q'
 $out | ConvertTo-Json -Depth 3 -Compress
 """
 
@@ -436,6 +498,7 @@ def test_closed_action_list_and_input_validation(arena):
     arena["scratch"].mkdir()
     out = run_ps(arena["scratch"], VALIDATION_SCRIPT, basic_data(arena, scratch=arena["scratch"]))
     assert "action not allowed: git-clean" in out["git_clean"]
+    assert "action not allowed: git-worktree-remove" in out["worktree_remove"]
     assert "action not allowed: docker-system-prune" in out["docker_prune"]
     assert "action not allowed: docker-volume-prune" in out["volume_prune"]
     assert "invalid recovery class" in out["bad_recovery"]
@@ -451,6 +514,10 @@ def test_closed_action_list_and_input_validation(arena):
     assert "item without path" in out["missing_path_field"]
     assert out["auto_ids"] == "created"
     assert out["auto_id_second"] == "item-0002"
+    assert out["task_ok"] == "created"
+    assert "identity-missing" in out["task_no_identity"]
+    assert "identity-invalid" in out["task_bad_identity"]
+    assert "action not allowed: task-remove" in out["task_log_name"]
 
 
 COLLECTOR_SCRIPT = """
@@ -513,13 +580,13 @@ $items = @(
     @{ id = 'keep_changed'; path = $data.second; action = 'delete'; recovery = 'regenerable' },
     @{ id = 'remove_ok'; path = $data.tree; action = 'delete'; recovery = 'regenerable' }
 )
-$null = New-CleanupPlan -Path $data.plan -Items $items -CreatedUtc $fixedTime
+$null = New-TestPlan -Path $data.plan -Items $items
 [System.IO.File]::AppendAllText($data.second, 'changed after approval')
 $out = [ordered]@{}
 foreach ($id in 'keep_irrecoverable', 'keep_changed', 'remove_ok') {
     $plan = Import-CleanupPlan -Path $data.plan
     $item = @($plan.items) | Where-Object { $_.id -eq $id } | Select-Object -First 1
-    $verdict = Test-PlanItemExecutable -Plan $plan -ItemId $id
+    $verdict = Test-PlanItemExecutable -Plan $plan -ItemId $id -SyncRoots @()
     if ($verdict.Ok) { Remove-Item -LiteralPath $item.path -Recurse -Force }
     $out[$id] = $verdict.Reason
 }
@@ -545,5 +612,5 @@ def test_plan_file_is_utf8_without_bom_and_valid_json(arena):
     raw = arena["plan"].read_bytes()
     assert not raw.startswith(b"\xef\xbb\xbf")
     parsed = json.loads(raw.decode("utf-8"))
-    assert parsed["version"] == 1
+    assert parsed["version"] == 2
     assert any("é" in item["path"] for item in parsed["items"])

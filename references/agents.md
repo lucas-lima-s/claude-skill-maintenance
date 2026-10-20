@@ -1,35 +1,40 @@
 # Scope `agents`: other agent CLI folders
 
-Read `SKILL.md` first. Skip any directory that does not exist. Steps marked
-**(exempt)** delete regenerable data without asking; everything else needs the
-R rule. Skill roots in these folders get the same report-only treatment as
-section 2.4 of `references/claude.md`.
+Read `SKILL.md` first. Skip any directory that does not exist. Only a folder
+that a verified catalog entry names may be deleted with `-Exempt` (the entry id
+is written in the step); everything else needs the R rule through a plan item.
+Skill roots in these folders get the same report-only treatment as section 2.4
+of `references/claude.md`.
 
 ## Codex (`~/.codex/`)
 
 Every removal goes through `Invoke-SafeDelete` (`scripts/cleanup_helpers.ps1`;
-see `references/machine.md`, cross-cutting rules): `-Exempt` for the exempt
-steps, a plan item for the R rule.
+see `references/machine.md`, cross-cutting rules), with
+`-ExecutionLog <log> -Lot <lot>` unless `config.require_execution_log` is
+`false`:
 
-Exempt:
+- A plan item, `-Path <path> -Plan <plan> -ItemId <id>`, for the R rule.
+- `-Path <folder> -Exempt -CatalogId <id>` only for the folder a verified
+  `exempt` entry names (`references/catalog.md`, "What `-Exempt` requires"),
+  never for its children, and only when `match_entries` returned the path as
+  `candidate`. Without an entry the helper answers `exempt-not-in-catalog` and
+  the step is a plan item. The helper re-applies the entry's `minAgeDays`
+  (`exempt-age`) and its `ownerCheck`.
+
+The `~/.codex/.tmp` folder has the entry `agent-tool-temp` (the whole folder,
+every file past `minAgeDays`, Codex not running):
 
 ```powershell
 . "<skill-dir>/scripts/cleanup_helpers.ps1"
 Import-MaintenanceConfig | Out-Null
-if ((Get-PathState -Path "$HOME/.codex/log/codex-tui.log") -eq 'present') {
-    Set-Content -LiteralPath "$HOME/.codex/log/codex-tui.log" -Value $null -ErrorAction SilentlyContinue
-}
-foreach ($name in 'bundled-marketplaces', 'marketplaces', 'plugins', 'legacy-primary-runtime-skills') {
-    Invoke-SafeDelete -Path "$HOME/.codex/.tmp/$name" -Exempt
-}
-if ((Get-PathState -Path "$HOME/.codex/tmp") -eq 'present') {
-    Get-ChildItem -LiteralPath "$HOME/.codex/tmp" -Force -ErrorAction SilentlyContinue |
-        ForEach-Object { Invoke-SafeDelete -Path $_.FullName -Exempt }
-}
-Invoke-SafeDelete -Path "$HOME/.codex/vendor_imports/skills-curated-cache.json" -Exempt
+Invoke-SafeDelete -Path "$HOME/.codex/.tmp" -Exempt -CatalogId agent-tool-temp -ExecutionLog '<log>' -Lot '<lot>'
 ```
 
-The TUI log is truncated, not deleted, because the CLI may hold it open.
+No entry covers `~/.codex/tmp` or `~/.codex/vendor_imports/skills-curated-cache.json`:
+list them with sizes and dates and remove them through plan items after the R
+rule. The TUI log `~/.codex/log/codex-tui.log` is report-only: show its size and
+date, and leave any truncation to the user, because the CLI may hold it open and
+truncating is not an action of this skill.
 
 R rule (user history): session transcripts older than 30 days. List them:
 
@@ -40,9 +45,13 @@ Get-ChildItem -LiteralPath "$HOME/.codex/sessions" -Recurse -File -Filter '*.jso
 ```
 
 then delete the confirmed list with `Invoke-SafeDelete` through plan items, and
-sweep the emptied folders with `Remove-EmptyFolders -Root "$HOME/.codex/sessions"`.
+list the emptied folders with `Remove-EmptyFolders -Root "$HOME/.codex/sessions"`;
+each goes through its own `empty-dir-delete` plan item.
 
-Residue (report, R rule, never read content): `~/.codex/credentials.env*`.
+Residue (report only, never read content): `~/.codex/credentials.env*`. Report
+path, size and date; the denial core refuses to plan or delete secret-shaped
+names, so tell the user to move the values into the vault and remove the file
+themselves.
 
 Never touch: `auth.json`, `config.toml`, `AGENTS.md`, `cap_sid`,
 `installation_id`, `.codex-global-state.json` and its current `.bak`,
@@ -66,9 +75,13 @@ rest of `config/`.
 ## Cursor (`~/.cursor/`)
 
 Report sizes only for `~/.cursor/` and the Cursor application caches under
-`$APPDATA/Cursor/{Cache,Code Cache,GPUCache}`; the application caches are
-exempt only while Cursor is not running (`Get-Process Cursor` returns nothing).
-Stale `*.tmp` files directly under `~/.cursor/` older than 7 days are exempt.
+`$APPDATA/Cursor/{Cache,Code Cache,GPUCache}`. Those three application caches
+match `chromium-cache-roaming`, `chromium-code-cache-roaming` and
+`chromium-gpucache-roaming`, and may be removed with `-Exempt -CatalogId <id>`
+(folder itself, `match_entries` returned `candidate`, Cursor not running:
+`ownerCheck` refuses otherwise). Stale `*.tmp` files directly under `~/.cursor/`
+older than 7 days have no entry: list them, and remove them only through plan
+items after the R rule.
 Never touch `mcp.json`, `cli-config.json`, `hooks.json` and its backups,
 `agents/`, `chats/`, `extensions/`, `managed/`, `plugins/`, `rules/`,
 `skills/`, `skills-cursor/`, `plans/` or `projects/`.

@@ -33,19 +33,47 @@ OFFLINE_ATTRIBUTE = 0x1000
 PRELUDE = """$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $data = Get-Content -Raw -LiteralPath $env:ROBUST_DATA -Encoding UTF8 | ConvertFrom-Json
-. (Join-Path $env:ROBUST_SCRIPTS 'quarantine.ps1')
+. (Join-Path $env:ROBUST_SCRIPTS 'cleanup_helpers.ps1')
+$script:MaintenanceConfigPath = $data.config_file
+$script:UninstallProvider = { @() }
+$script:ServiceProvider = { @() }
+$script:ProcessProvider = { @() }
+$script:InUseProvider = { [pscustomobject]@{ Complete = $true; Reason = $null; Lockers = @(); Skipped = 0 } }
 $fixedTime = [datetime]::SpecifyKind([datetime]'2026-10-20T10:00:00', [System.DateTimeKind]::Utc)
 $clock = { $fixedTime }
 $differentVolume = { param($a, $b) $false }
+$script:ExecutionLogRequirement = $false
 $script:HashLog = New-Object 'System.Collections.Generic.List[string]'
 $script:QuarantineHashProvider = { param($p) $script:HashLog.Add($p); [MaintNative]::Sha256($p) }
+function Add-Approval([hashtable]$Item) {
+    $defaults = @{
+        decision       = 'approved'
+        decided_by     = 'reviewer'
+        decided_utc    = '2026-10-20T10:00:00.0000000Z'
+        evidence_state = 'ok'
+    }
+    foreach ($key in $defaults.Keys) { if (-not $Item.ContainsKey($key)) { $Item[$key] = $defaults[$key] } }
+    $Item
+}
 function New-Plan {
     param([object[]]$Items)
-    New-CleanupPlan -Path $data.plan_file -Items $Items -Force -CreatedUtc $fixedTime
+    $approved = @($Items | ForEach-Object { Add-Approval $_ })
+    $hashes = Get-CurrentProvenanceHashes -ConfigPath $data.config_file -CatalogPath $data.catalog_file
+    New-CleanupPlan -Path $data.plan_file -Items $approved -Force -CreatedUtc $fixedTime -CodeSha256 $hashes.code -ConfigSha256 $hashes.config -CatalogSha256 $hashes.catalog -SyncRoots @()
 }
 function Get-MoveItem {
-    param([string]$Id, [string]$Path, [string]$Destination = $data.quarantine)
-    @{ id = $Id; path = $Path; action = 'move'; recovery = 'quarantine'; destination = $Destination }
+    param([string]$Id, [string]$Path, [string]$Destination = $data.quarantine, [string]$Rule = '')
+    $item = @{ id = $Id; path = $Path; action = 'move'; recovery = 'quarantine'; destination = $Destination }
+    if ($Rule) { $item.rule = $Rule }
+    $item
+}
+function Set-PlanItemFields {
+    param([string]$Path, [string]$Id, [hashtable]$Fields)
+    $plan = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
+    $item = @($plan.items) | Where-Object { $_.id -eq $Id } | Select-Object -First 1
+    foreach ($key in $Fields.Keys) { $item.$key = $Fields[$key] }
+    $plan.plan_sha256 = Get-PlanHash -Plan $plan
+    [System.IO.File]::WriteAllText($Path, ($plan | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
 }
 function Invoke-Move {
     param($Item, $Plan, [string]$Root = $data.quarantine, [string]$Path = $null, [hashtable]$Extra = @{})
@@ -192,6 +220,8 @@ def arena(tmp_path):
         "canary_dir": base / "canary",
         "scratch": base / "scratch",
         "plan_file": base / "scratch" / "plan.json",
+        "config_file": base / "scratch" / "maintenance.json",
+        "catalog_file": base / "scratch" / "catalog.json",
     }
     for key in ("origin", "quarantine", "canary_dir", "scratch"):
         layout[key].mkdir()
@@ -199,6 +229,10 @@ def arena(tmp_path):
     canary.write_bytes(b"canary-content-must-never-change")
     before = (canary.read_bytes(), canary.stat().st_mtime_ns, sorted(p.name for p in layout["canary_dir"].iterdir()))
     layout["canary"] = canary
+    layout["config_file"].write_text(
+        json.dumps({"require_execution_log": False, "catalog_path": str(layout["catalog_file"])}), encoding="utf-8"
+    )
+    layout["catalog_file"].write_text(json.dumps({"schemaVersion": 1, "entries": []}), encoding="utf-8")
     yield layout
     after = (canary.read_bytes(), canary.stat().st_mtime_ns, sorted(p.name for p in layout["canary_dir"].iterdir()))
     assert after == before
@@ -212,6 +246,8 @@ def base_data(arena: dict, **extra) -> dict:
         "quarantine": str(arena["quarantine"]),
         "origin": str(arena["origin"]),
         "canary": str(arena["canary"]),
+        "config_file": str(arena["config_file"]),
+        "catalog_file": str(arena["catalog_file"]),
         "drive": os.path.splitdrive(str(arena["base"]))[0],
     }
     data.update({key: str(value) if isinstance(value, Path) else value for key, value in extra.items()})
@@ -387,21 +423,26 @@ def test_secret_shaped_and_unsafe_names_inside_are_refused_without_reading(arena
         handle.write(b"y")
     expected = {name: tree_digest(path) for name, path in (("secret", secret), ("pem", pem), ("unsafe", unsafe))}
     body = """
+$strict = @{}
+foreach ($name in @('has_secret', 'has_pem', 'has_unsafe')) {
+    try { New-Plan -Items @(Get-MoveItem -Id 'x' -Path (Join-Path $data.origin $name)) | Out-Null; $strict[$name] = 'created' }
+    catch { $strict[$name] = $_.Exception.Message }
+}
 $plan = New-Plan -Items @(
-    (Get-MoveItem -Id 's1' -Path (Join-Path $data.origin 'has_secret')),
-    (Get-MoveItem -Id 's2' -Path (Join-Path $data.origin 'has_pem')),
-    (Get-MoveItem -Id 's3' -Path (Join-Path $data.origin 'has_unsafe'))
+    (Get-MoveItem -Id 's1' -Path (Join-Path $data.origin 'has_secret') -Rule 'secrets-accepted'),
+    (Get-MoveItem -Id 's2' -Path (Join-Path $data.origin 'has_pem') -Rule 'secrets-accepted')
 )
 $results = foreach ($item in $plan.items) { Invoke-Move -Item $item -Plan $plan }
-Write-Result @{ results = @($results); hashed = @($script:HashLog) }
+$scan = Get-QuarantineTree -ProbeRoot (ConvertTo-ProbePath -Path (Join-Path $data.origin 'has_unsafe'))
+Write-Result @{ results = @($results); hashed = @($script:HashLog); strict = $strict; scanner = $scan.Reason }
 """
     try:
         out = run_quarantine(arena, body)
-        assert [r["Reason"] for r in out["results"]] == [
-            "secret-shape-inside",
-            "secret-shape-inside",
-            "unsafe-name-inside",
-        ]
+        assert [r["Reason"] for r in out["results"]] == ["secret-shape-inside", "secret-shape-inside"]
+        assert "secret-named-descendants" in out["strict"]["has_secret"]
+        assert "secret-named-descendants" in out["strict"]["has_pem"]
+        assert "protected-descendants" in out["strict"]["has_unsafe"]
+        assert out["scanner"] == "unsafe-name-inside"
         assert out["hashed"] == []
         assert tree_digest(secret) == expected["secret"]
         assert tree_digest(pem) == expected["pem"]
@@ -450,19 +491,22 @@ def test_target_and_plan_refusals_leave_everything_in_place(arena):
     body = """
 $driveRoot = $data.drive + '\\'
 $bundle = Join-Path $data.origin 'bundle'
-$plan = New-Plan -Items @(
-    (Get-MoveItem -Id 'p1' -Path $bundle),
-    (Get-MoveItem -Id 'p2' -Path (Join-Path $data.quarantine 'inside')),
-    (Get-MoveItem -Id 'p3' -Path $bundle -Destination (Join-Path $bundle 'inner_q')),
-    (Get-MoveItem -Id 'p4' -Path $bundle -Destination (Join-Path $data.base '.ssh\\q')),
-    (Get-MoveItem -Id 'p5' -Path $bundle -Destination (Join-Path $data.base 'link_root')),
-    (Get-MoveItem -Id 'p6' -Path $bundle -Destination (Join-Path $data.base 'link_root\\sub')),
-    (Get-MoveItem -Id 'p7' -Path $bundle -Destination (Join-Path $data.base 'missing_root')),
-    (Get-MoveItem -Id 'p8' -Path $bundle -Destination (Join-Path $data.base 'root_is_file.txt')),
-    (Get-MoveItem -Id 'p9' -Path $bundle -Destination $driveRoot),
-    (Get-MoveItem -Id 'p10' -Path $bundle),
-    (Get-MoveItem -Id 'a/b' -Path $bundle)
-)
+$ids = @('p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8', 'p9', 'p10', 'a/b')
+$forgedDestinations = @{
+    p3 = (Join-Path $bundle 'inner_q'); p4 = (Join-Path $data.base '.ssh\\q'); p5 = (Join-Path $data.base 'link_root')
+    p6 = (Join-Path $data.base 'link_root\\sub'); p7 = (Join-Path $data.base 'missing_root')
+    p8 = (Join-Path $data.base 'root_is_file.txt'); p9 = $driveRoot
+}
+$refusedAtPlanTime = [ordered]@{}
+foreach ($id in $forgedDestinations.Keys) {
+    try { New-Plan -Items @(Get-MoveItem -Id $id -Path $bundle -Destination $forgedDestinations[$id]) | Out-Null; $refusedAtPlanTime[$id] = 'created' }
+    catch { $refusedAtPlanTime[$id] = $_.Exception.Message }
+}
+$plan = New-Plan -Items @($ids | ForEach-Object {
+    if ($_ -eq 'p2') { Get-MoveItem -Id $_ -Path (Join-Path $data.quarantine 'inside') } else { Get-MoveItem -Id $_ -Path $bundle }
+})
+foreach ($id in $forgedDestinations.Keys) { Set-PlanItemFields -Path $data.plan_file -Id $id -Fields @{ destination = $forgedDestinations[$id] } }
+$plan = Import-CleanupPlan -Path $data.plan_file
 $items = @{}
 foreach ($item in $plan.items) { $items[$item.id] = $item }
 $cases = [ordered]@{}
@@ -489,10 +533,14 @@ $cases['retention-class'] = Invoke-Move -Item $items['p10'] -Plan $plan -Extra @
 $cases['retention-days'] = Invoke-Move -Item $items['p10'] -Plan $plan -Extra @{ RetentionClass = 'operational' }
 $result = [ordered]@{}
 foreach ($key in $cases.Keys) { $result[$key] = $cases[$key].Reason }
+$result['plan-time'] = $refusedAtPlanTime
 Write-Result $result
 """
     out = run_quarantine(arena, body)
     try:
+        plan_time = out["plan-time"]
+        for case in ("p4", "p5", "p6", "p9"):
+            assert plan_time[case].startswith("destination-denied:"), (case, plan_time[case])
         assert out["destination-inside-origin"] == "destination-inside-origin"
         assert out["origin-inside-quarantine"] == "origin-inside-quarantine"
         assert out["destination-denied"] == "destination-denied:secret-shape"
@@ -770,12 +818,16 @@ Write-Result @($a.Status, $b.Status)
     remove_body = """
 $day = { param($n) [scriptblock]::Create('$fixedTime.AddDays(' + $n + ')') }
 $out = [ordered]@{}
-$out['work-far-future'] = (Remove-Quarantine -ReceiptPath $data.work -ValidationDone -Clock (& $day 4000)).Reason
-$out['operational-early'] = (Remove-Quarantine -ReceiptPath $data.operational -ValidationDone -Clock (& $day 6)).Reason
-$out['operational-no-validation'] = (Remove-Quarantine -ReceiptPath $data.operational -Clock (& $day 8)).Reason
-$done = Remove-Quarantine -ReceiptPath $data.operational -ValidationDone -Clock (& $day 8)
+$plan = Import-CleanupPlan -Path $data.plan_file
+$gate = @{ Plan = $plan; ExpectedPlanSha256 = $plan.plan_sha256 }
+$out['work-far-future'] = (Remove-Quarantine -ReceiptPath $data.work -ValidationDone -Clock (& $day 4000) @gate).Reason
+$out['operational-early'] = (Remove-Quarantine -ReceiptPath $data.operational -ValidationDone -Clock (& $day 6) @gate).Reason
+$out['operational-no-validation'] = (Remove-Quarantine -ReceiptPath $data.operational -Clock (& $day 8) @gate).Reason
+$out['operational-no-plan'] = (Remove-Quarantine -ReceiptPath $data.operational -ValidationDone -Clock (& $day 8)).Reason
+$out['operational-no-token'] = (Remove-Quarantine -ReceiptPath $data.operational -ValidationDone -Clock (& $day 8) -Plan $plan).Reason
+$done = Remove-Quarantine -ReceiptPath $data.operational -ValidationDone -Clock (& $day 8) @gate
 $out['operational-removed'] = $done.Status
-$out['operational-again'] = (Remove-Quarantine -ReceiptPath $data.operational -ValidationDone -Clock (& $day 9)).Reason
+$out['operational-again'] = (Remove-Quarantine -ReceiptPath $data.operational -ValidationDone -Clock (& $day 9) @gate).Reason
 $out['restore-after-removal'] = (Restore-Quarantine -ReceiptPath $data.operational).Reason
 Write-Result $out
 """
@@ -783,6 +835,8 @@ Write-Result $out
     assert out["work-far-future"] == "retention-class-never-expires"
     assert out["operational-early"] == "retention-not-elapsed"
     assert out["operational-no-validation"] == "validation-pending"
+    assert out["operational-no-plan"] == "plan-required"
+    assert out["operational-no-token"] == "plan-sha-required"
     assert out["operational-removed"] == "removed"
     assert out["operational-again"] == "receipt-not-removable:removed"
     assert out["restore-after-removal"] == "receipt-not-restorable:removed"
@@ -802,11 +856,15 @@ def test_junction_inside_the_origin_is_never_followed(arena):
         pytest.skip("cannot create a junction here")
     external_digest = tree_digest(external)
     body = """
-$plan = New-Plan -Items @(Get-MoveItem -Id 'j1' -Path (Join-Path $data.origin 'with_link'))
-Write-Result (Invoke-Move -Item $plan.items[0] -Plan $plan)
+$strict = try { New-Plan -Items @(Get-MoveItem -Id 'j0' -Path (Join-Path $data.origin 'with_link')) | Out-Null; 'created' } catch { $_.Exception.Message }
+$plan = New-Plan -Items @(Get-MoveItem -Id 'j1' -Path (Join-Path $data.origin 'with_link') -Rule 'links-unlinked')
+$moved = Invoke-Move -Item $plan.items[0] -Plan $plan
+Write-Result @{ moved = $moved; strict = $strict }
 """
     try:
-        result = run_quarantine(arena, body)
+        out = run_quarantine(arena, body)
+        result = out["moved"]
+        assert "links-not-unlinked" in out["strict"]
         assert result["Status"] == "refused"
         assert result["Reason"] == "reparse-inside"
         assert tree_digest(external) == external_digest
@@ -902,8 +960,7 @@ $retry = Invoke-Move -Item $plan.items[0] -Plan $plan
 Write-Result @{ locked = $locked; receipts = $receiptsWhileLocked; items = $itemsWhileLocked; retry = $retry }
 """
     out = run_quarantine(arena, body)
-    assert out["locked"]["Status"] == "failed"
-    assert out["locked"]["OriginDeleted"] is False
+    assert (out["locked"]["Status"], out["locked"]["Reason"]) == ("refused", "in-use")
     assert out["receipts"] == 0
     assert out["items"] == 0
     assert out["retry"]["Status"] == "quarantined"

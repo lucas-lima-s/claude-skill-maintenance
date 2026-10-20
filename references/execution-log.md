@@ -12,8 +12,12 @@ first failure. Helpers live in `scripts/execution_log.ps1` (dot-sourced by
 cold-storage volume, never inside a cloud-sync folder, and never in the
 repository. `New-ExecutionLog -Root <cold_storage_root> -RunId <run id>` creates
 it and refuses a root that the deny core denies (drive root, system roots,
-profile root, secret-shaped names, links) or that does not exist. The file is
-kept when the same run id is opened again.
+profile root, secret-shaped names, links), that sits under a cloud-sync root
+(`root-synced`; `-SyncRoots` overrides the default roots from the environment)
+or that does not exist. The file is kept when the same run id is opened again.
+Registry exports and scheduled-task XML written by the executors land in the
+same run folder, next to the log. Use a separate run id for the git branch
+deletions (see "When to stop").
 
 ## Format
 
@@ -34,19 +38,70 @@ on close. Fields:
 | `path`, `backup` | The target and the backup that makes it recoverable, or `null`. |
 | `path_redacted`, `backup_redacted` | `true` when the value had a secret shape. The literal is then never written; the entry carries `path_segments` and `path_sha256_12` (or the `backup_` equivalents) instead. |
 | `reason` | Short code or message, control characters removed, at most 240 characters. A redacted path inside it becomes `<path>`. |
+| `attempt_id`, `phase` | Only on the lines of a write-ahead attempt: the id (8 to 64 letters, digits or `-`) shared by its lines, and `attempt`, `result` or `reconciled`. |
+
+The `action` names are a closed, coarser set than the plan action ids:
+
+| Plan action | Log `action` | Written by |
+|---|---|---|
+| `delete`, `empty-dir-delete` | `delete` | `Invoke-SafeDelete`, `Remove-Quarantine` |
+| `move` | `quarantine` | `Move-ToQuarantine`, `Invoke-QuarantineBatch` |
+| `git-update-ref-delete`, `git-push-delete`, `git-branch-delete` | `branch-delete` | `git_predicates.py delete` |
+| `docker-rmi`, `docker-volume-rm`, `docker-builder-prune` | `docker-rm` | `Invoke-PlannedDockerRmi`, `Invoke-PlannedDockerVolumeRm`, `Invoke-PlannedDockerBuilderPrune` |
+| `registry-delete` | `registry-remove` | `Invoke-PlannedRegistryDelete` |
+| `task-delete` | `task-remove` | `Invoke-PlannedTaskDelete` |
+
+`git-branch-delete` appears for completeness only: no helper runs it, because a
+typed `git branch -d` is a manual action of the user.
+
+## Write-ahead attempts
+
+Before it acts, `Invoke-SafeDelete`, `Move-ToQuarantine`, `Remove-Quarantine`
+and every `Invoke-Planned*` executor append an `attempt` line (status `unknown`,
+reason `attempt`, or the cutoff and size summary for a build-cache removal) with a new
+`attempt_id`, and only then act. If that line cannot be written, the item is refused as `intent-not-logged`
+and nothing is touched. After the action the same id gets a `result` line with
+the real outcome. A crash between the two leaves an open attempt, which stops its
+lot. Settle it only after checking the real state of the path:
+`Resolve-ExecutionLogAttempt -Log <log> -AttemptId <id> -Outcome <ok|skipped|failed> -Reason <text>`
+appends a `reconciled` line that closes it. A reason is required.
+
+## Required by default
+
+`config.require_execution_log` defaults to `true` (also without a config, or
+with an unreadable one). Without `-ExecutionLog`, `Invoke-SafeDelete` and
+`Move-ToQuarantine` answer `log-required` and do nothing. Only a literal `false`
+in the config lets them run unlogged, which is for tests and throwaway runs.
+The executors (`Invoke-Planned*`) and `git_predicates.py delete` ignore that
+switch: they always need a log.
 
 ## When to stop
 
-`Test-BatchShouldStop -Log <log> -Lot <lot>` is true after any `failed` or
-`unknown` entry in that lot, and for every lot when the log has an unreadable
-line. `Invoke-SafeDelete`, `Move-ToQuarantine` and `Invoke-QuarantineBatch`
-accept `-ExecutionLog <log>` and `-Lot <lot>`; with a log they check this before
+`Test-BatchShouldStop -Log <log> -Lot <lot> [-PlanSha256 <hash>]` is true after
+any `failed` or `unknown` entry in that lot or in any lot that recorded the same
+`plan_sha256`, while one of those attempts is still open, and for every lot when
+the log has an unreadable line. `Invoke-SafeDelete`, `Move-ToQuarantine`,
+`Invoke-QuarantineBatch`, `Remove-Quarantine` and the executors accept
+`-ExecutionLog <log>` and `-Lot <lot>`; with a log they check this before
 acting, refuse with `batch-stopped` once the lot stopped, and record every
 outcome. The result gains `Logged`, `LogError` and `BatchStopped`. A write
 failure sets `Logged` to false and `BatchStopped` to true: stop the batch.
-Without `-ExecutionLog` nothing changes. Verify the effect of each batch before
-opening the next lot, and open a new lot only after the cause of a stop is
-understood.
+Verify the effect of each batch before opening the next lot, and open a new lot
+only after the cause of a stop is understood.
+
+## Resuming after a failure
+
+`Resolve-ExecutionLogAttempt` closes only an open attempt (a crash left an
+`attempt` line without a result): check the real state of the target first.
+A `failed` or `unknown` result line is never erased, so it keeps blocking the
+lot and every lot of the same plan hash. To retry, the coordinator rebuilds the
+plan (a new `plan_sha256`), the owner approves the new hash as the token, and
+the retry runs in a new lot. A corrupt line in the middle of the log stops every
+lot of that log: start a new run id. `git_predicates.py delete` uses its own
+journal check, `ExecutionJournal.should_stop`, which ignores lots: any failure
+or open attempt anywhere in the file stops it, so give the branch deletions
+their own run log instead of the one the other batches use.
+`Restore-Quarantine` writes nothing to the log; its receipt is the record.
 
 ## Reading it
 
