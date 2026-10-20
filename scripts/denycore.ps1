@@ -5,6 +5,8 @@ $script:DenyCoreBuiltUtc = $null
 $script:DenyCoreTtlSeconds = 300
 $script:DenyClock = { [datetime]::UtcNow }
 $script:DescendantMatcherProvider = $null
+$script:SoftDescendantMatcherProvider = $null
+$script:AcceptanceSetCeiling = 1000000
 $script:Backslash = [char[]]@('\')
 $script:ProbeSyntaxPattern = '[\x00-\x1f*?"<>|]'
 $script:ReservedDeviceNamePattern = '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$'
@@ -260,7 +262,29 @@ public static class FsSafe {
     }
   }
 
+  static bool Scan(string path, string plain, string rel, bool secret, FsDeleteGuard guard, FsDeleteOutcome outcome) {
+    FileSystemInfo[] children = new DirectoryInfo(path).GetFileSystemInfos();
+    string prefix = plain.TrimEnd('\\') + "\\";
+    string probePrefix = path.TrimEnd('\\') + "\\";
+    foreach (FileSystemInfo child in children) {
+      string childRel = rel.Length == 0 ? child.Name : rel + "\\" + child.Name;
+      FileAttributes attributes = child.Attributes;
+      bool isLink = (attributes & FileAttributes.ReparsePoint) != 0;
+      bool isDirectory = (attributes & FileAttributes.Directory) != 0;
+      bool childSecret;
+      if (!guard.Allows(childRel, prefix + child.Name, secret, isLink, out childSecret)) { return Abort(outcome, "tree-changed"); }
+      if (isDirectory && !isLink) {
+        if (!Scan(probePrefix + child.Name, prefix + child.Name, childRel, childSecret, guard, outcome)) { return false; }
+      }
+    }
+    return true;
+  }
+
   static bool WalkDirectory(string path, string expected, FsDeleteOutcome outcome, bool emptyOnly) {
+    return WalkDirectory(path, expected, outcome, emptyOnly, null, "", false);
+  }
+
+  static bool WalkDirectory(string path, string expected, FsDeleteOutcome outcome, bool emptyOnly, FsDeleteGuard guard, string rel, bool secret) {
     using (SafeFileHandle handle = Open(path, DELETE_ACCESS | READ_ATTRIBUTES, ShareDeleteForTests ? SHARE_ALL : SHARE_READ_WRITE)) {
       if (handle.IsInvalid) { return Abort(outcome, "win32:" + Marshal.GetLastWin32Error()); }
       string final = FinalPath(handle);
@@ -275,13 +299,16 @@ public static class FsSafe {
       foreach (FileSystemInfo child in children) {
         string childPath = probePrefix + child.Name;
         string childExpected = prefix + child.Name;
+        string childRel = rel.Length == 0 ? child.Name : rel + "\\" + child.Name;
         FileAttributes attributes = child.Attributes;
         bool isLink = (attributes & FileAttributes.ReparsePoint) != 0;
         bool isDirectory = (attributes & FileAttributes.Directory) != 0;
+        bool childSecret = false;
+        if (guard != null && !guard.Allows(childRel, childExpected, secret, isLink, out childSecret)) { return Abort(outcome, "tree-changed"); }
         if (isDirectory && !isLink) {
           Action<string> hook = OnDescend;
           if (hook != null) { hook(childPath); }
-          if (!WalkDirectory(childPath, childExpected, outcome, false)) { return false; }
+          if (!WalkDirectory(childPath, childExpected, outcome, false, guard, childRel, childSecret)) { return false; }
         }
         else if (!DeleteLeaf(childPath, childExpected, outcome)) { return false; }
       }
@@ -301,6 +328,10 @@ public static class FsSafe {
   }
 
   public static FsDeleteOutcome Delete(string probePath, string approvedPlain, bool emptyOnly) {
+    return Delete(probePath, approvedPlain, emptyOnly, null);
+  }
+
+  public static FsDeleteOutcome Delete(string probePath, string approvedPlain, bool emptyOnly, FsDeleteGuard guard) {
     FsDeleteOutcome outcome = new FsDeleteOutcome();
     try {
       string expected = approvedPlain;
@@ -313,13 +344,68 @@ public static class FsSafe {
         if (emptyOnly) { outcome.Abort = "not-a-directory"; return outcome; }
         outcome.Deleted = DeleteLeaf(probePath, expected, outcome);
       }
-      else { outcome.Deleted = WalkDirectory(probePath, expected, outcome, emptyOnly); }
+      else {
+        if (guard != null && !Scan(probePath, expected, "", false, guard, outcome)) { outcome.Deleted = false; return outcome; }
+        outcome.Deleted = WalkDirectory(probePath, expected, outcome, emptyOnly, guard, "", false);
+      }
     }
     catch (Exception ex) {
       outcome.Deleted = false;
       if (outcome.Abort == null) { outcome.Abort = "error:" + ex.GetType().Name; }
     }
     return outcome;
+  }
+}
+
+public sealed class FsDeleteGuard {
+  readonly System.Collections.Generic.List<string> rootSegments = new System.Collections.Generic.List<string>();
+  readonly System.Collections.Generic.List<System.Text.RegularExpressions.Regex[]> secretParts = new System.Collections.Generic.List<System.Text.RegularExpressions.Regex[]>();
+  readonly System.Collections.Generic.List<System.Text.RegularExpressions.Regex> hard = new System.Collections.Generic.List<System.Text.RegularExpressions.Regex>();
+  readonly System.Collections.Generic.List<System.Text.RegularExpressions.Regex> soft = new System.Collections.Generic.List<System.Text.RegularExpressions.Regex>();
+  readonly System.Collections.Generic.HashSet<string> secrets = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+  readonly System.Collections.Generic.HashSet<string> devTree = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+  readonly System.Collections.Generic.HashSet<string> links = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+  public void AddRootSegment(string value) { rootSegments.Add(value); }
+  public void AddSecretPattern(string[] parts) {
+    System.Text.RegularExpressions.Regex[] compiled = new System.Text.RegularExpressions.Regex[parts.Length];
+    for (int i = 0; i < parts.Length; i++) {
+      compiled[i] = new System.Text.RegularExpressions.Regex(parts[i], System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    }
+    secretParts.Add(compiled);
+  }
+  public void AddHard(System.Text.RegularExpressions.Regex value) { hard.Add(value); }
+  public void AddSoft(System.Text.RegularExpressions.Regex value) { soft.Add(value); }
+  public void AllowSecret(string rel) { secrets.Add(rel); }
+  public void AllowDevTree(string rel) { devTree.Add(rel); }
+  public void AllowLink(string rel) { links.Add(rel); }
+
+  bool SecretShaped(string rel) {
+    System.Collections.Generic.List<string> segments = new System.Collections.Generic.List<string>(rootSegments);
+    segments.AddRange(rel.Split('\\'));
+    int count = segments.Count;
+    foreach (System.Text.RegularExpressions.Regex[] parts in secretParts) {
+      int width = parts.Length;
+      if (width == 0 || width > count) { continue; }
+      bool match = true;
+      for (int j = 0; j < width; j++) {
+        if (!parts[j].IsMatch(segments[count - width + j])) { match = false; break; }
+      }
+      if (match) { return true; }
+    }
+    return false;
+  }
+
+  public bool Allows(string rel, string plain, bool parentSecret, bool isLink, out bool secret) {
+    secret = parentSecret || SecretShaped(rel);
+    foreach (System.Text.RegularExpressions.Regex regex in hard) { if (regex.IsMatch(plain)) { return false; } }
+    if (isLink && !links.Contains(rel)) { return false; }
+    if (secret) { return secrets.Contains(rel); }
+    if (isLink) { return true; }
+    foreach (System.Text.RegularExpressions.Regex regex in soft) {
+      if (regex.IsMatch(plain)) { return devTree.Contains(rel); }
+    }
+    return true;
   }
 }
 
@@ -448,6 +534,45 @@ function Get-DescendantMatchers {
     $found = & $script:DescendantMatcherProvider
     if ($null -eq $found) { return @() }
     @($found)
+}
+
+function Get-SoftDescendantMatchers {
+    if ($null -eq $script:SoftDescendantMatcherProvider) { return @() }
+    $found = & $script:SoftDescendantMatcherProvider
+    if ($null -eq $found) { return @() }
+    @($found)
+}
+
+function Get-PathSetSha256 {
+    param($Paths)
+    $list = @($Paths)
+    if ($list.Count -eq 0) { return $null }
+    $separator = [char]0
+    $keys = New-Object 'string[]' $list.Count
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        $value = [string]$list[$i]
+        if ($value.Length -eq 0 -or $value -match '[\x00-\x1f]') { throw 'path-set-invalid' }
+        $keys[$i] = $value.ToUpperInvariant() + [string]$separator + $value
+    }
+    [System.Array]::Sort($keys, [System.StringComparer]::Ordinal)
+    $encoding = New-Object System.Text.UTF8Encoding($false, $true)
+    $hash = [System.Security.Cryptography.IncrementalHash]::CreateHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    try {
+        $prefix = New-Object 'byte[]' 4
+        foreach ($key in $keys) {
+            $bytes = $encoding.GetBytes($key.Substring($key.IndexOf($separator) + 1))
+            $length = $bytes.Length
+            $prefix[0] = [byte](($length -shr 24) -band 0xFF)
+            $prefix[1] = [byte](($length -shr 16) -band 0xFF)
+            $prefix[2] = [byte](($length -shr 8) -band 0xFF)
+            $prefix[3] = [byte]($length -band 0xFF)
+            $hash.AppendData($prefix)
+            $hash.AppendData($bytes)
+        }
+        $digest = $hash.GetHashAndReset()
+        return (($digest | ForEach-Object { $_.ToString('x2') }) -join '')
+    }
+    finally { $hash.Dispose() }
 }
 
 function New-DenyCoreFailure {
@@ -769,45 +894,71 @@ function Get-TreeProfile {
         [Parameter(Mandatory, Position = 0)][string]$Path,
         [string[]]$ExtraDeny = @(),
         [ValidateRange(1, 2147483647)][int]$MaxEntries = 200000,
-        [object[]]$Matchers
+        [object[]]$Matchers,
+        [object[]]$SoftMatchers,
+        [ValidateRange(0, 86400)][double]$BudgetSeconds = 0
     )
-    $descendantMatchers = @()
-    if ($PSBoundParameters.ContainsKey('Matchers')) { $descendantMatchers = @($Matchers) }
-    else {
-        try { $descendantMatchers = @(Get-DescendantMatchers) }
-        catch { return [pscustomobject]@{ Root = $null; Reason = 'matchers-unavailable'; Entries = 0; Files = 0; Dirs = 0; Bytes = [long]0; NewestWriteUtc = $null; OldestWriteUtc = $null; LinksInside = 0; SecretShaped = 0; Protected = @(); ProtectedCount = 0; Unverifiable = 1; Truncated = $false } }
-    }
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $result = [ordered]@{
-        Root           = $null
-        Reason         = ''
-        Entries        = 0
-        Files          = 0
-        Dirs           = 0
-        Bytes          = [long]0
-        NewestWriteUtc = $null
-        OldestWriteUtc = $null
-        LinksInside    = 0
-        SecretShaped   = 0
-        Protected      = @()
-        ProtectedCount = 0
-        Unverifiable   = 0
-        Truncated      = $false
+        Root               = $null
+        Reason             = ''
+        Entries            = 0
+        Files              = 0
+        Dirs               = 0
+        Bytes              = [long]0
+        NewestWriteUtc     = $null
+        OldestWriteUtc     = $null
+        LinksInside        = 0
+        SecretShaped       = 0
+        Protected          = @()
+        ProtectedCount     = 0
+        ProtectedHardCount = 0
+        DevTreeCount       = 0
+        Unverifiable       = 0
+        Truncated          = $false
     }
     $protectedList = New-Object 'System.Collections.Generic.List[string]'
+    $secretList = New-Object 'System.Collections.Generic.List[string]'
+    $softList = New-Object 'System.Collections.Generic.List[string]'
+    $linkList = New-Object 'System.Collections.Generic.List[string]'
+    $descendantMatchers = @()
+    $softCandidates = @()
+    try {
+        if ($PSBoundParameters.ContainsKey('Matchers')) { $descendantMatchers = @($Matchers) }
+        else { $descendantMatchers = @(Get-DescendantMatchers) }
+        if ($PSBoundParameters.ContainsKey('SoftMatchers')) { $softCandidates = @($SoftMatchers) }
+        elseif (-not $PSBoundParameters.ContainsKey('Matchers')) { $softCandidates = @(Get-SoftDescendantMatchers) }
+    }
+    catch {
+        $result.Reason = 'matchers-unavailable'
+        $result.Unverifiable = 1
+        return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList)
+    }
+    $softSet = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($candidate in $softCandidates) { if ($null -ne $candidate) { $softSet.Add($candidate) } }
+    $hardMatchers = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($matcher in $descendantMatchers) {
+        if ($null -eq $matcher) { continue }
+        $isSoft = $false
+        foreach ($soft in $softSet) {
+            if ([object]::ReferenceEquals($matcher, $soft)) { $isSoft = $true; break }
+        }
+        if (-not $isSoft) { $hardMatchers.Add($matcher) }
+    }
     try {
         $core = Get-DenyCore
-        if (-not $core.Valid) { $result.Reason = $core.Reason; $result.Unverifiable = 1; return [pscustomobject]$result }
+        if (-not $core.Valid) { $result.Reason = $core.Reason; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList) }
         $normalized = ConvertTo-DenyPath -Path $Path
-        if (-not $normalized.Ok) { $result.Reason = $normalized.Reason; $result.Unverifiable = 1; return [pscustomobject]$result }
+        if (-not $normalized.Ok) { $result.Reason = $normalized.Reason; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList) }
         if ($normalized.Base.StartsWith('\\') -and -not (Test-UncAllowed -Path $normalized.Path -Core $core)) {
             $result.Reason = 'unc-not-allowed'
             $result.Unverifiable = 1
-            return [pscustomobject]$result
+            return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList)
         }
         $root = Resolve-DenyLongPath -Path $normalized.Path
         $result.Root = $root
         $context = New-DenyContext -Core $core -ExtraDeny $ExtraDeny
-        if ($null -eq $context) { $result.Reason = 'extra-deny-invalid'; $result.Unverifiable = 1; return [pscustomobject]$result }
+        if ($null -eq $context) { $result.Reason = 'extra-deny-invalid'; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList) }
         $related = New-Object 'System.Collections.Generic.List[object]'
         foreach ($entry in @($context.Ordered)) {
             if ((Test-PathBoundaryPrefix -Path $entry.Path -Prefix $root) -or (Test-PathBoundaryPrefix -Path $root -Prefix $entry.Path)) {
@@ -817,20 +968,20 @@ function Get-TreeProfile {
         $scoped = [pscustomobject]@{ Core = $core; Ordered = $related.ToArray() }
 
         $state = Get-PathState -Path $root
-        if ($state -ne 'present') { $result.Reason = $state; $result.Unverifiable = 1; return [pscustomobject]$result }
+        if ($state -ne 'present') { $result.Reason = $state; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList) }
         $rootLink = [DenyNative]::LinkProbe($root)
         if ($rootLink -eq 1) {
             $result.Reason = 'root-is-link'
             $result.LinksInside = 1
             $result.Unverifiable = 1
-            return [pscustomobject]$result
+            return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList)
         }
-        if ($rootLink -ne 0) { $result.Reason = 'unverifiable'; $result.Unverifiable = 1; return [pscustomobject]$result }
+        if ($rootLink -ne 0) { $result.Reason = 'unverifiable'; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList) }
         $rootAttributes = & $script:PathAttributeProvider (ConvertTo-ProbePath -Path $root)
         if (-not ($rootAttributes -band [System.IO.FileAttributes]::Directory)) {
             $result.Reason = 'not-a-directory'
             $result.Unverifiable = 1
-            return [pscustomobject]$result
+            return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList)
         }
 
         $rootSegments = [string[]]@($normalized.Segments)
@@ -841,6 +992,12 @@ function Get-TreeProfile {
         $oldest = $null
         $bytes = [long]0
         while ($stack.Count -gt 0 -and -not $result.Truncated) {
+            if ($BudgetSeconds -gt 0 -and $clock.Elapsed.TotalSeconds -gt $BudgetSeconds) {
+                $result.Reason = 'budget-exceeded'
+                $result.Truncated = $true
+                $result.Unverifiable++
+                break
+            }
             $item = $stack.Pop()
             $probeDirectory = ConvertTo-ProbePath -Path $item.Dir
             try {
@@ -854,6 +1011,12 @@ function Get-TreeProfile {
             $prefix = $item.Dir.TrimEnd('\') + '\'
             foreach ($child in $children) {
                 if ($result.Entries -ge $MaxEntries) { $result.Truncated = $true; break }
+                if ($BudgetSeconds -gt 0 -and ($result.Entries % 1024) -eq 1023 -and $clock.Elapsed.TotalSeconds -gt $BudgetSeconds) {
+                    $result.Reason = 'budget-exceeded'
+                    $result.Truncated = $true
+                    $result.Unverifiable++
+                    break
+                }
                 $result.Entries++
                 $name = $null
                 try {
@@ -886,24 +1049,39 @@ function Get-TreeProfile {
                 $segments = [string[]]@($item.Segments + $name)
                 $secret = $item.Secret -or (Test-SecretShape -Segments $segments -SecretParts $core.SecretParts -TailOnly)
                 if ($secret) { $result.SecretShaped++ }
-                $denied = $secret
-                if ($isLink) { $result.LinksInside++; $denied = $true }
-                if (-not $denied) {
-                    $childNormalized = ConvertTo-DenyPath -Path $childPath
-                    if (-not $childNormalized.Ok) { $denied = $true }
+                if ($isLink) { $result.LinksInside++; $linkList.Add($relative) }
+                $category = $null
+                $childNormalized = ConvertTo-DenyPath -Path $childPath
+                if (-not $childNormalized.Ok) { $category = 'hard' }
+                else {
+                    $verdict = Get-DenyVerdict -Context $scoped -Normalized $childNormalized -Full $childNormalized.Path -Descendant
+                    if ($verdict.Denied) { $category = 'hard' }
                     else {
-                        $verdict = Get-DenyVerdict -Context $scoped -Normalized $childNormalized -Full $childNormalized.Path -Descendant
-                        if ($verdict.Denied) { $denied = $true }
-                        else {
-                            foreach ($matcher in $descendantMatchers) {
-                                if ($matcher.IsMatch($childNormalized.Path)) { $denied = $true; break }
-                            }
+                        foreach ($matcher in $hardMatchers) {
+                            if ($matcher.IsMatch($childNormalized.Path)) { $category = 'hard'; break }
                         }
                     }
                 }
-                if ($denied) {
+                if ($null -eq $category) {
+                    if ($secret) { $category = 'secret' }
+                    elseif ($isLink) { $category = 'link' }
+                    else {
+                        foreach ($matcher in $softSet) {
+                            if ($matcher.IsMatch($childNormalized.Path)) { $category = 'soft'; break }
+                        }
+                    }
+                }
+                if ($null -ne $category) {
                     $result.ProtectedCount++
                     if ($protectedList.Count -lt 200) { $protectedList.Add($relative) }
+                    if ($category -eq 'secret') { $secretList.Add($relative) }
+                    elseif ($category -eq 'soft') { $softList.Add($relative); $result.DevTreeCount++ }
+                    elseif ($category -eq 'hard') { $result.ProtectedHardCount++ }
+                    if ($secretList.Count -gt $script:AcceptanceSetCeiling -or $softList.Count -gt $script:AcceptanceSetCeiling -or $linkList.Count -gt $script:AcceptanceSetCeiling) {
+                        $result.Truncated = $true
+                        $result.Unverifiable++
+                        break
+                    }
                 }
                 if ($isDirectory -and -not $isLink) {
                     $stack.Push([pscustomobject]@{ Dir = $childPath; Rel = $relative; Segments = $segments; Secret = $secret })
@@ -919,5 +1097,25 @@ function Get-TreeProfile {
         $result.Unverifiable++
     }
     $result.Protected = $protectedList.ToArray()
-    [pscustomobject]$result
+    Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList
+}
+
+function Complete-TreeProfile {
+    param([System.Collections.IDictionary]$Fields, $SecretList, $SoftList, $LinkList)
+    $Fields['SecretPaths'] = $SecretList.ToArray()
+    $Fields['DevTreePaths'] = $SoftList.ToArray()
+    $Fields['LinkPaths'] = $LinkList.ToArray()
+    $Fields['SecretSetSha256'] = $null
+    $Fields['DevTreeSetSha256'] = $null
+    try {
+        $Fields['SecretSetSha256'] = Get-PathSetSha256 -Paths $Fields['SecretPaths']
+        $Fields['DevTreeSetSha256'] = Get-PathSetSha256 -Paths $Fields['DevTreePaths']
+    }
+    catch {
+        $Fields['SecretSetSha256'] = $null
+        $Fields['DevTreeSetSha256'] = $null
+        if (-not $Fields['Reason']) { $Fields['Reason'] = 'set-hash-failed' }
+        $Fields['Unverifiable'] = [int]$Fields['Unverifiable'] + 1
+    }
+    [pscustomobject]$Fields
 }

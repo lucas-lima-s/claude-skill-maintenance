@@ -55,6 +55,8 @@ example; nothing is pre-filled with a real path.
 | `in_use_budget_seconds` | `in_use_guard` | Defaults to `60`. Time budget of one handle scan; past it the answer is `in-use-unknown`. |
 | `in_use_cache_seconds` | `in_use_guard` | Defaults to `60`. A finished handle scan is reused for this long, so a batch of items does not rescan for each one. |
 | `in_use_probe_max_files` | `in_use_guard` | Defaults to `200`. After the handle scan, the guard opens up to this many files of the item with exclusive sharing (the most recently written first); a sharing violation means a process holds the file and the item is refused as `in-use`. When the item has more files than this limit, or a file cannot be probed, the answer is `in-use-unknown`. A value that is not a positive number is ignored. |
+| `snapshot_max_entries` | `Get-PathSnapshot` (plan build, `Test-PlanItemExecutable`, every delete and move) | Defaults to `200000`. The most descendants one directory snapshot walks; a larger tree is `unknown` and is refused. Accepts an integer from `1000` to `1000000`; any other value (a string, a fraction, `true`, out of range) is ignored and the default applies. Raising it costs memory and time on each snapshot. The in-use probe walks up to the larger of 200,000 entries and this value. |
+| `snapshot_budget_seconds` | `Get-PathSnapshot`, `Get-OwnerAcceptanceEvidence` | Defaults to `600`. Wall-clock budget of one descendant walk; when it runs out the tree is `unknown` and refused, never measured in part. Accepts a number from `10` to `7200`; any other value is ignored and the default applies. |
 | `protected_paths` | `Test-ProtectedPath` (all destructive scopes) | No literal-path protections beyond the denial core and the technical baseline. |
 | `protected_patterns` | `Test-ProtectedPath` (all destructive scopes) | No regex protections beyond the denial core and the technical baseline. |
 | `root_junk_names` | Phase 4 root-junk sweep | Defaults to the example list (`$Windows.~WS`, `OneDriveTemp`, etc.). |
@@ -148,8 +150,9 @@ unless `in_use_guard` is `false`.
    batches**, verifying sync after each batch.
 6. **The denial core is fixed in the code; the config only adds.** What is never
    touched (other accounts' profiles, the profile root, system roots,
-   `Windows\Installer`, `Package Cache`, `WindowsApps`, secret-shaped names,
-   live links on the path, names with a trailing dot or space) lives in
+   `Windows\Installer`, `Package Cache`, `WindowsApps`, secret-shaped names (a
+   folder holding one is removed only under the hashed owner acceptance of
+   section 11), live links on the path, names with a trailing dot or space) lives in
    `scripts/denycore.json` and the code, and no config key can remove an entry.
    `config.protected_paths` and `config.protected_patterns` add protections on
    top of it and of the technical baseline; an unconfigured install keeps the
@@ -161,7 +164,7 @@ unless `in_use_guard` is `false`.
    ownership to get past an access error.
 8. **Git is never destructive by default**: no `git clean`, no `git gc`, no
    `git reflog expire`, no `git remote prune`, no worktree changes; only
-   branches proven merged are deleted, from an approved plan, after a verified
+   branches proven merged (or ordered by the owner, rule 5) are deleted, from an approved plan, after a verified
    bundle and the R rule. The commands that run, only inside `git_predicates.py
    delete`, are `git update-ref -d refs/heads/<name> <oid>` (pinned to the
    approved OID, so a branch that moved is not deleted, for every proof rule
@@ -316,13 +319,86 @@ owner approved, hashed so that the helpers can tell it changed.
 Each item has `id`, `path` (a label such as the image reference for a Docker
 item), `kind`, `action` (one of the ids in rule 11 of section 6), `bytes`,
 `mtime_utc`, `recovery` (`regenerable`, `recoverable`, `quarantine` or
-`irrecoverable`; the last never executes), `catalog_id`, `rule` (free text; the
-tokens `secrets-accepted`, `links-unlinked` and `artifact-of:<catalog id>` are
-read, and `Invoke-SafeDelete` still refuses a tree with secret-shaped
-descendants whatever the token says), `backup`, `destination` (a move only,
-never under a cloud-sync root), the descendant counters (`links_inside`,
-`secret_shaped`, `protected_count`, `unverifiable`) and the fields below. The
-set of item fields is closed: an unknown field aborts the build.
+`irrecoverable`; the last executes only under the owner acceptance below),
+`catalog_id`, `rule` (free text; the tokens in the table below are read, the
+rest is a note), `backup`, `destination` (a move only, never under a
+cloud-sync root), the descendant counters (`links_inside`, `secret_shaped`,
+`protected_count`, `unverifiable`) and the fields below. The set of item fields
+is closed: an unknown field aborts the build.
+
+Tokens are separated by spaces, commas or semicolons and are case-sensitive.
+
+| `rule` token | Effect |
+|---|---|
+| `links-unlinked` | A tree with links inside may be removed: each link is unlinked, never followed. |
+| `artifact-of:<catalog id>` | Names the catalog entry whose regenerable artifact the path is (owner check). |
+| `secrets-accepted:<64 lowercase hex>` | Lifts `secret-named-descendants` only when the hash equals the live `SecretSetSha256` of the tree; any other value, a malformed or second differing hash, or a tree without secret-shaped names is refused as `secrets-set-changed`. |
+| `devtree-accepted:<64 lowercase hex>` | Lifts `protected-descendants` for descendants protected only by the baseline dev-environment patterns (`node_modules`, `.venv`, `site-packages`, `*.dist-info`) when the hash equals the live `DevTreeSetSha256`; otherwise `devtree-set-changed`. Any other protected descendant still refuses the item. |
+| `irrecoverable-accepted` | Lets an `irrecoverable` `delete` or `empty-dir-delete` item run when the caller also passes `-IrrecoverableConfirmedBy`. |
+| `secrets-accepted` (bare, legacy) | Ignored: it lifts nothing. |
+
+### Owner acceptance bound to the tree
+
+Some trees are refused by the guards even after the owner decided to delete
+them: a project folder with a `.env` inside, a checkout whose `node_modules` or
+`.venv` is protected by the baseline, an item whose recovery class is
+`irrecoverable`. The owner may accept such an item explicitly, one item at a
+time, and the acceptance is bound to the exact tree it was given for.
+
+- `Get-OwnerAcceptanceEvidence -Path <folder> [-ExtraDeny]` walks the tree
+  (names only, never contents) and returns `SecretPaths` and
+  `DevTreePaths` (relative paths), `SecretSetSha256`, `DevTreeSetSha256`,
+  `ProtectedHardCount`, `LinksInside`, `Acceptable` and the `Tokens` to copy into
+  the item's `rule`. Show the owner the two lists in the session before they
+  accept; never copy `SecretPaths` into the report, the plan or the log (the
+  plan keeps only the hash).
+- Each hash is the SHA-256 (lowercase hex) of the relative paths (backslash
+  separators) sorted ordinally by their upper-case invariant form, ties broken
+  ordinally, each written as a 4-byte big-endian byte length followed by its
+  UTF-8 bytes. A name with a character below `0x20` cannot be hashed and makes
+  the tree unverifiable. The skill computes the hash; there is no reason to
+  compute it by hand.
+- **What the acceptance binds.** The tokens bind the names (relative paths) of
+  the accepted descendants, and the plan item binds the total size and the
+  newest last-write time of the tree. They do not bind file contents: a file
+  rewritten with the same size and an older timestamp is not detected. A token
+  is generic for a name set (two trees with the same names produce the same
+  token), so produce it with `Get-OwnerAcceptanceEvidence` for the folder the
+  owner is looking at, never copy it from another item.
+- `New-CleanupPlan`, `Test-PlanItemExecutable` and `Invoke-SafeDelete` compare
+  each hashed token with the live tree. A secret-shaped file or a
+  `node_modules` child added after the plan changes the counters
+  (`descendants-changed`) or the set (`secrets-set-changed`,
+  `devtree-set-changed`), and the item is refused. The delete itself scans the
+  tree again and then walks it with the accepted sets: a secret-shaped name, a
+  `.git` or other hard-protected path, a dev-environment path or a link that the
+  last check did not see stops it as `tree-changed` (status `LEFT`).
+- Never accepted this way: a nested `.git`, a deny-core path, a
+  `protected_paths` or `protected_patterns` match (even one that repeats a
+  baseline pattern, and even under a secret-shaped folder such as
+  `credentials-service\.git` or `.ssh\<protected name>`), a name that cannot be
+  represented safely (a trailing dot or space, also inside a secret-shaped
+  folder), an unreadable descendant, or a link without `links-unlinked`.
+  `ProtectedHardCount` counts them and must be `0`.
+- A tree with more than 1,000,000 secret-shaped, dev-environment or link
+  entries is truncated and refused as unverifiable, and so is a walk that runs
+  past `snapshot_budget_seconds`.
+- `irrecoverable` items: `Invoke-SafeDelete ... -IrrecoverableConfirmedBy '<who
+  confirmed, and when>'` is the owner's second confirmation, asked right before
+  that item runs. It is a free string supplied by the caller and is not checked
+  against `decided_by`. Control and format characters are removed; what remains
+  must hold at least 3 visible characters and at most 120 characters, otherwise
+  the item is refused as `irrecoverable-confirmer-invalid`. Without the
+  `irrecoverable-accepted` token or without a confirmation the item is refused
+  as `irrecoverable-not-confirmed`; `move`, Docker, registry, task and git
+  actions keep refusing `irrecoverable` as `irrecoverable-not-supported`. The
+  item needs an execution log even when `require_execution_log` is `false`
+  (`log-required`), and the cleaned confirmation goes into the `reason` of its
+  `attempt` and `result` lines only when the item actually runs; a refusal never
+  logs it.
+- Quarantine still refuses a tree with a secret-shaped name inside
+  (`secret-shape-inside`); a `devtree-accepted` move copies the dev tree into
+  the quarantine like any other content.
 
 | Field | Meaning |
 |---|---|
@@ -355,7 +431,7 @@ write an `attempt` line before the action and a `result` line after it.
 
 | Plan action | Function | Approved identity | What it checks | Log action and what it records |
 |---|---|---|---|---|
-| `delete`, `empty-dir-delete` | `Invoke-SafeDelete -Path -Plan -ItemId -ExecutionLog -Lot` | the path itself | denial core, owner check, handle guard, provenance hashes, the item as built; `empty-dir-delete` also that the folder is still empty | `delete`: path, bytes, backup, reason |
+| `delete`, `empty-dir-delete` | `Invoke-SafeDelete -Path -Plan -ItemId -ExecutionLog -Lot [-IrrecoverableConfirmedBy]` | the path itself | denial core, owner check, handle guard, provenance hashes, the item as built; `empty-dir-delete` also that the folder is still empty | `delete`: path, bytes, backup, reason |
 | `move` | `Move-ToQuarantine -Path -QuarantineRoot -PlanItem -Plan` (one item) or `Invoke-QuarantineBatch -Plan -QuarantineRoot` (all `move` items, stops at the first failure) | the path, the `destination` equal to `-QuarantineRoot` | the same guards as the delete, another volume, free space, copy verified by inventory hashes | `quarantine`: path, bytes, receipt path as backup |
 | `move` (expired copy) | `Remove-Quarantine -ReceiptPath -ValidationDone -Plan -ExpectedPlanSha256 -ExecutionLog` | the receipt | class `operational` and its days elapsed, the plan whose hash the receipt holds, the item still `approved` | `delete`: the quarantine copy |
 | `git-update-ref-delete`, `git-push-delete` | `git_predicates.py delete` (section 12.7) | the tip object id | classification still `safe`, ref still at the id, bundle verified, live-session guard | `branch-delete`: the ref |
@@ -456,8 +532,9 @@ $token = (Test-CleanupPlan -Plan $planFile).ComputedSha256
   and again whenever an answer changes (`-Force` overwrites an existing file).
   A `pending` item refuses the whole plan, so a deferred item stays out of it.
 - The builder aborts on the first bad item (denied path, evidence `unknown`,
-  secret-shaped or link descendants without their `rule` token, a move with no
-  allowed destination); fix or drop that item and build again.
+  secret-shaped, dev-environment or link descendants without their `rule`
+  token, a hashed token that no longer matches the tree, a move with no allowed
+  destination); fix or drop that item and build again.
 - `New-CleanupPlan` returns the plan it just wrote and checked. The hashes of the
   code, config and catalog come from `Get-CurrentProvenanceHashes`.
 - `frozen_list_sha256` is the hash of the list the owner answered. No helper

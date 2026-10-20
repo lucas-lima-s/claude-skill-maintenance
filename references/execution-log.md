@@ -58,7 +58,8 @@ typed `git branch -d` is a manual action of the user.
 
 Before it acts, `Invoke-SafeDelete`, `Move-ToQuarantine`, `Remove-Quarantine`
 and every `Invoke-Planned*` executor append an `attempt` line (status `unknown`,
-reason `attempt`, or the cutoff and size summary for a build-cache removal) with a new
+reason `attempt`, or the cutoff and size summary for a build-cache removal, or
+`attempt; irrecoverable-confirmed-by: <text>` for an `irrecoverable` delete) with a new
 `attempt_id`, and only then act. If that line cannot be written, the item is refused as `intent-not-logged`
 and nothing is touched. After the action the same id gets a `result` line with
 the real outcome. A crash between the two leaves an open attempt, which stops its

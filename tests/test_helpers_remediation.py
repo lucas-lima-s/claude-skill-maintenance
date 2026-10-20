@@ -486,11 +486,12 @@ def test_a_secret_named_descendant_blocks_the_whole_deletion_even_with_a_plan(ar
     (victim / "data.bin").write_bytes(b"x" * 16)
     (victim / "credentials.txt").write_text("never", encoding="utf-8")
     body = """
-$plan = New-TestPlan -Items @(@{ id = 'a'; path = $data.victim; action = 'delete'; recovery = 'regenerable'; rule = 'secrets-accepted' })
-Write-Result (Get-Outcome (Invoke-SafeDelete -Path $data.victim -Plan $plan -ItemId 'a'))
+try { New-TestPlan -Items @(@{ id = 'a'; path = $data.victim; action = 'delete'; recovery = 'regenerable'; rule = 'secrets-accepted' }) | Out-Null; $built = 'created' }
+catch { $built = $_.Exception.Message }
+Write-Result @{ built = $built }
 """
     out = run(arena, body, victim=victim)
-    assert out == {"status": "REFUSED", "reason": "secret-named-descendants"}
+    assert out["built"].startswith("secret-named-descendants:")
     assert (victim / "credentials.txt").exists()
     assert (victim / "data.bin").exists()
 

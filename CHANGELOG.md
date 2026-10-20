@@ -1,5 +1,63 @@
 # Changelog
 
+## [1.2.0]
+
+Not yet tagged; builds on the untagged 1.1.0 content below.
+
+### Added
+
+- Owner acceptance bound to the tree. `Get-TreeProfile` collects the relative
+  paths of every secret-shaped descendant and of every descendant protected
+  only by the baseline dev-environment patterns (`node_modules`, `.venv`,
+  `site-packages`, `*.dist-info`), and exposes `SecretSetSha256`,
+  `DevTreeSetSha256`, `DevTreeCount` and `ProtectedHardCount`;
+  `Get-PathSnapshot` carries them. The `rule` tokens
+  `secrets-accepted:<sha256>` and `devtree-accepted:<sha256>` lift
+  `secret-named-descendants` and `protected-descendants` only while the hash
+  equals the live set; otherwise the item is refused as `secrets-set-changed` or
+  `devtree-set-changed` by the builder, `Test-PlanItemExecutable` and
+  `Invoke-SafeDelete`. A nested `.git`, deny-core paths, configured protections
+  (even one that repeats a baseline pattern), unsafe names, unreadable
+  descendants and links are never accepted this way, also under a
+  secret-shaped folder. The acceptance binds names (relative paths) plus the
+  item's total size and newest last-write time, not file contents, and a token
+  is generic for a name set. Each set hash is computed incrementally over
+  length-prefixed UTF-8 names; a name with a character below `0x20` makes the
+  tree unverifiable.
+- `Get-OwnerAcceptanceEvidence -Path` returns both lists, both hashes and the
+  tokens to show the owner before they accept.
+- The directory delete scans the tree again and walks it with the accepted
+  sets: a secret-shaped name, a hard-protected path, a dev-environment path or a
+  link that the last check did not see stops it as `tree-changed`.
+- `irrecoverable` items run as `delete` or `empty-dir-delete` when the `rule`
+  holds `irrecoverable-accepted` and the caller passes
+  `-IrrecoverableConfirmedBy <text>` (new parameter of `Invoke-SafeDelete`,
+  `Invoke-SafeDeleteCore`, `Test-PlanItemExecutable` and
+  `Assert-PlanItemUnchanged`). Otherwise `irrecoverable-not-confirmed`; other
+  actions keep `irrecoverable-not-supported`. The confirmation is a free caller
+  string, not checked against `decided_by`: control and format characters are
+  removed and it must keep 3 to 120 characters (`irrecoverable-confirmer-invalid`).
+  Such an item always needs an execution log, and the cleaned confirmation is
+  written to the reason of its `attempt` and `result` lines only when it runs.
+- Config key `snapshot_max_entries` (default `200000`, accepted range
+  `1000`..`1000000`) for the descendant walk of `Get-PathSnapshot`; the in-use
+  probe now walks up to the larger of 200,000 entries and this value.
+- Config key `snapshot_budget_seconds` (default `600`, accepted range
+  `10`..`7200`): a walk that runs past it leaves the tree unverifiable.
+
+- Rule 5, owner order, for `git_predicates.py delete`. A `git-update-ref-delete` or `git-push-delete` plan item whose `rule` carries the token `owner-order` may delete a branch that rules 1 to 4 cannot prove merged (exclusive commits, archived work). The classification still runs and is kept as `evidence`; only the merge proof is waived. The never-list (protected names, base branch, case variants, checked-out branches, head or base of an open PR, dependabot with an open PR), the remote's default branch, a branch under rebase or bisect in any worktree, `config.protected_branches` (now read by `delete` from `config/maintenance.json`), a missing ref, a moved OID, a failed or unreadable ref, worktree, base or ancestry check, contradictory PR data and a shallow repository (`shallow-repository`) still refuse the item. On an owner-ordered item any `rule` word outside the known tokens refuses the plan (`rule-token-unknown:<id>`).
+- Token `no-pr-lookup`, honoured only next to `owner-order`: the owner accepts a deletion when the PR lookup is unavailable (a Bitbucket remote, `gh` failing). Without it such an item is refused with `PR lookup unavailable`. It is honoured only when the lookup is unavailable while the plan is prepared; if the lookup answers, the waiver is dropped and a later lookup failure aborts the item. A lookup with only one of its two halves answering counts as unavailable, and an open PR in the answering half still refuses. With the waiver in force no PR check runs, so an open PR the forge cannot report is not seen. When the lookup does answer at run time, an open or new PR still stops the item.
+- Manifest entries record `rule`, `owner_order`, `no_pr_lookup` and the classification `evidence`. `classify_branch_staged` exposes the stage a classification ended in; `classify_branch` output is unchanged.
+
+### Changed
+
+- `plan_branch_deletion` and `execute_deletion_plan` accept rule 5 only when the approval entry for the ref carries the owner order (and the `no_pr_lookup` waiver when used); rule 5 needs no `headRefOid`. `delete_remote_branch` gained `pr_lookup_waived`. Bundle, verify, list-heads, a new restore test for every rule (each bundled ref is fetched into a throwaway bare repository under the cold storage root and must match its OID; on failure the bundle stays and nothing is deleted), manifest re-read, live-session guard, OID-pinned `update-ref -d`, lease-pinned push, execution journal and stop-on-first-failure are unchanged.
+
+
+- The bare `secrets-accepted` token is ignored: a tree with secret-shaped
+  descendants now needs the hashed token at plan build too.
+- The report's `irrecoverable` blocker names the acceptance it needs.
+
 ## [Unreleased]
 
 Content of the 1.1.0 release, not yet tagged.

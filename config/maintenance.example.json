@@ -22,6 +22,8 @@
   "in_use_budget_seconds": 60,
   "in_use_cache_seconds": 60,
   "in_use_probe_max_files": 200,
+  "snapshot_max_entries": 200000,
+  "snapshot_budget_seconds": 600,
   "protected_paths": [],
   "protected_patterns": [],
   "root_junk_names": ["$Windows.~WS", "OneDriveTemp", "Symbols", "Config.Msi", "found.000", "msdownld.tmp", "DumpStack.log.tmp", "TMP*.tmp"],

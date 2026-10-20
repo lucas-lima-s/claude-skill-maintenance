@@ -428,9 +428,11 @@ foreach ($name in @('has_secret', 'has_pem', 'has_unsafe')) {
     try { New-Plan -Items @(Get-MoveItem -Id 'x' -Path (Join-Path $data.origin $name)) | Out-Null; $strict[$name] = 'created' }
     catch { $strict[$name] = $_.Exception.Message }
 }
+$bound = @{}
+foreach ($name in @('has_secret', 'has_pem')) { $bound[$name] = 'secrets-accepted:' + (Get-PathSnapshot -Path (Join-Path $data.origin $name)).SecretSetSha256 }
 $plan = New-Plan -Items @(
-    (Get-MoveItem -Id 's1' -Path (Join-Path $data.origin 'has_secret') -Rule 'secrets-accepted'),
-    (Get-MoveItem -Id 's2' -Path (Join-Path $data.origin 'has_pem') -Rule 'secrets-accepted')
+    (Get-MoveItem -Id 's1' -Path (Join-Path $data.origin 'has_secret') -Rule $bound['has_secret']),
+    (Get-MoveItem -Id 's2' -Path (Join-Path $data.origin 'has_pem') -Rule $bound['has_pem'])
 )
 $results = foreach ($item in $plan.items) { Invoke-Move -Item $item -Plan $plan }
 $scan = Get-QuarantineTree -ProbeRoot (ConvertTo-ProbePath -Path (Join-Path $data.origin 'has_unsafe'))

@@ -102,6 +102,8 @@ def test_new_keys_have_explicit_agreed_defaults():
     assert config["in_use_budget_seconds"] == 60
     assert config["in_use_cache_seconds"] == 60
     assert config["in_use_probe_max_files"] == 200
+    assert config["snapshot_max_entries"] == 200000
+    assert config["snapshot_budget_seconds"] == 600
     assert "cold_storage_root" not in config
     assert "allow_unc" not in config
 
@@ -136,6 +138,8 @@ def test_setup_documents_each_new_key_with_its_default():
         "in_use_budget_seconds": "Defaults to `60`",
         "in_use_cache_seconds": "Defaults to `60`",
         "in_use_probe_max_files": "Defaults to `200`",
+        "snapshot_max_entries": "Defaults to `200000`",
+        "snapshot_budget_seconds": "Defaults to `600`",
     }
     for key, marker in expectations.items():
         assert marker in rows[key], key
@@ -153,6 +157,13 @@ def test_the_example_matches_the_defaults_the_code_uses():
         match = re.search(rf"\$script:{variable}\s*=\s*(\d+)", helpers)
         assert match is not None, variable
         assert int(match.group(1)) == config[key], key
+    plan = (ROOT / "scripts" / "plan.ps1").read_text(encoding="utf-8")
+    match = re.search(r"\$script:SnapshotMaxEntriesDefault\s*=\s*(\d+)", plan)
+    assert match is not None
+    assert int(match.group(1)) == config["snapshot_max_entries"]
+    match = re.search(r"\$script:SnapshotBudgetDefault\s*=\s*(\d+)", plan)
+    assert match is not None
+    assert int(match.group(1)) == config["snapshot_budget_seconds"]
 
 
 def test_every_config_key_the_scripts_read_is_in_the_example():

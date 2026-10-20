@@ -131,7 +131,8 @@ State rules the report applies:
   approved by the user whose evidence is `unknown` is `approved_blocked_by_evidence` until the evidence closes.
   A status of `approved` without a recorded user decision is downgraded to `decision`.
 - Reversibility is `regenerable`, `recoverable`, `quarantine` or `irrecoverable`. The `irrecoverable` class is shown
-  but never eligible for execution in this version.
+  but never eligible by itself: it runs only as `delete` or `empty-dir-delete` with the `irrecoverable-accepted`
+  rule token and the owner's confirmation at execution (`SETUP.md`, section 11).
 - A candidate is eligible only when its class is executable, its status is `candidate` or `approved`, its evidence
   is `ok` and no veto fired. Eligible is necessary, never approval of the execution.
 - A path shaped like a secret (`.ssh`, `.aws`, `.env`, `*.pem`, `*.key`, browser `Login Data` or `Cookies`) is

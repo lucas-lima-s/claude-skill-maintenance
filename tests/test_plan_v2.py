@@ -786,7 +786,9 @@ $out.secret = Try-Plan @(Tree-Item $null) 'd1'
 $out.lookalike = Try-Plan @(Tree-Item 'not-secrets-accepted') 'd2'
 $out.prefixed = Try-Plan @(Tree-Item 'xsecrets-accepted') 'd3'
 $out.links_rule_only = Try-Plan @(Tree-Item 'links-unlinked') 'd4'
-$out.accepted = Try-Plan @(Tree-Item 'cache; secrets-accepted') 'd5'
+$out.bare = Try-Plan @(Tree-Item 'cache; secrets-accepted') 'd6'
+$out.secret_set = $secretSnapshot.SecretSetSha256
+$out.accepted = Try-Plan @(Tree-Item ('cache; secrets-accepted:' + $secretSnapshot.SecretSetSha256)) 'd5'
 $out.accepted_exec = Get-Verdict (Join-Path $data.scratch 'd5.json') 't1'
 $out | ConvertTo-Json -Depth 4 -Compress
 """
@@ -801,12 +803,14 @@ def test_directory_with_a_secret_inside_is_refused_unless_accepted(shell, arena)
     assert out["lookalike"].startswith("secret-named-descendants:")
     assert out["prefixed"].startswith("secret-named-descendants:")
     assert out["links_rule_only"].startswith("secret-named-descendants:")
+    assert out["bare"].startswith("secret-named-descendants:")
+    assert out["secret_set"] == hashlib.sha256(b"\x00\x00\x00\x04.env").hexdigest()
     assert out["accepted"] == "created"
     assert out["accepted_exec"]["ok"] is True
     stored = json.loads((arena["scratch"] / "d5.json").read_text(encoding="utf-8"))
     item = stored["items"][0]
     assert (item["secret_shaped"], item["protected_count"], item["links_inside"], item["unverifiable"]) == (1, 1, 0, 0)
-    assert item["rule"] == "cache; secrets-accepted"
+    assert item["rule"] == "cache; secrets-accepted:" + out["secret_set"]
     assert (arena["tree"] / ".env").read_text(encoding="utf-8") == "canary-secret"
     assert_canary(arena)
 
@@ -814,8 +818,9 @@ def test_directory_with_a_secret_inside_is_refused_unless_accepted(shell, arena)
 def test_snapshot_counts_are_rechecked_at_execution(shell, arena):
     (arena["tree"] / ".env").write_text("canary-secret", encoding="utf-8")
     create = """
+$bound = 'secrets-accepted:' + (Get-PathSnapshot -Path $data.tree).SecretSetSha256
 $null = New-TestPlan -Path $data.plan -Items @(@{ id = 't1'; path = $data.tree; action = 'delete';
-    recovery = 'regenerable'; rule = 'secrets-accepted' })
+    recovery = 'regenerable'; rule = $bound })
 $out = [ordered]@{ initial = Get-Verdict $data.plan 't1' }
 $out | ConvertTo-Json -Depth 3 -Compress
 """
@@ -890,16 +895,18 @@ $out.snapshot = [ordered]@{ state = $snapshot.State; unverifiable = $snapshot.Un
 $out.unreadable = Try-Plan @(@{ id = 't1'; path = $data.tree; action = 'delete'; recovery = 'regenerable' }) 'u1'
 $script:TreeEntryProvider = $original
 $out.readable = Try-Plan @(@{ id = 't1'; path = $data.tree; action = 'delete'; recovery = 'regenerable' }) 'u2'
-$base = [pscustomobject]@{ Kind = 'directory'; Unverifiable = 0; SecretShaped = 0; LinksInside = 0; ProtectedCount = 0 }
+$base = [pscustomobject]@{ Kind = 'directory'; Unverifiable = 0; SecretShaped = 0; LinksInside = 0; ProtectedCount = 0; SecretSetSha256 = $null }
 function Refusal($changes, $rule) {
     $copy = $base.PSObject.Copy()
     foreach ($key in $changes.Keys) { $copy.$key = $changes[$key] }
     [string](Get-DescendantRefusal -Snapshot $copy -Rule $rule)
 }
+$set = 'e' * 64
 $out.refusal_clean = Refusal @{} ''
 $out.refusal_protected = Refusal @{ ProtectedCount = 2 } ''
-$out.refusal_protected_with_secret_rule = Refusal @{ ProtectedCount = 2; SecretShaped = 1 } 'secrets-accepted'
-$out.refusal_protected_covered = Refusal @{ ProtectedCount = 2; SecretShaped = 2 } 'secrets-accepted'
+$out.refusal_protected_with_secret_rule = Refusal @{ ProtectedCount = 2; SecretShaped = 1; SecretSetSha256 = $set } ('secrets-accepted:' + $set)
+$out.refusal_protected_covered = Refusal @{ ProtectedCount = 2; SecretShaped = 2; SecretSetSha256 = $set } ('secrets-accepted:' + $set)
+$out.refusal_bare_secret_rule = Refusal @{ ProtectedCount = 2; SecretShaped = 2; SecretSetSha256 = $set } 'secrets-accepted'
 $out.refusal_links = Refusal @{ LinksInside = 1; ProtectedCount = 1 } ''
 $out.refusal_links_covered = Refusal @{ LinksInside = 1; ProtectedCount = 1 } 'links-unlinked'
 $out.refusal_unverifiable = Refusal @{ Unverifiable = 1 } 'secrets-accepted links-unlinked'
@@ -920,6 +927,7 @@ def test_unreadable_descendants_and_protected_counts_are_refused(shell, arena):
     assert out["refusal_protected"] == "protected-descendants"
     assert out["refusal_protected_with_secret_rule"] == "protected-descendants"
     assert out["refusal_protected_covered"] == ""
+    assert out["refusal_bare_secret_rule"] == "secret-named-descendants"
     assert out["refusal_links"] == "links-not-unlinked"
     assert out["refusal_links_covered"] == ""
     assert out["refusal_unverifiable"] == "unverifiable-descendants"

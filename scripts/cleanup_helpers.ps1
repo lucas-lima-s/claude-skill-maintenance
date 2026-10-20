@@ -4,10 +4,12 @@
 . (Join-Path $PSScriptRoot 'execution_log.ps1')
 . (Join-Path $PSScriptRoot 'quarantine.ps1')
 
-$script:BaselineProtectedPatterns = @(
-    '[\\/]\.git($|[\\/])', '[\\/]node_modules($|[\\/])', '[\\/]\.venv($|[\\/])',
+$script:BaselineHardPatterns = @('[\\/]\.git($|[\\/])')
+$script:BaselineSoftPatterns = @(
+    '[\\/]node_modules($|[\\/])', '[\\/]\.venv($|[\\/])',
     '[\\/]site-packages($|[\\/])', '\.dist-info($|[\\/])'
 )
+$script:BaselineProtectedPatterns = @($script:BaselineHardPatterns) + @($script:BaselineSoftPatterns)
 $script:Config = $null
 $script:ConfigState = $null
 $script:ConfigLoadedPath = $null
@@ -133,10 +135,17 @@ function Get-ProtectionRegexes {
     if ($null -ne $script:ProtectionRegexCache) { return $script:ProtectionRegexCache }
     $options = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
     $patterns = New-Object 'System.Collections.Generic.List[regex]'
+    $soft = New-Object 'System.Collections.Generic.List[regex]'
     $paths = New-Object 'System.Collections.Generic.List[regex]'
-    foreach ($pattern in @($script:ProtectedPatterns)) { $patterns.Add((New-Object System.Text.RegularExpressions.Regex -ArgumentList ([string]$pattern), $options)) }
+    $softBudget = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($pattern in @($script:BaselineSoftPatterns)) { $softBudget.Add([string]$pattern) }
+    foreach ($pattern in @($script:ProtectedPatterns)) {
+        $regex = New-Object System.Text.RegularExpressions.Regex -ArgumentList ([string]$pattern), $options
+        $patterns.Add($regex)
+        if ($softBudget.Remove([string]$pattern)) { $soft.Add($regex) }
+    }
     foreach ($pattern in @($script:ProtectedPathPatterns)) { $paths.Add((New-Object System.Text.RegularExpressions.Regex -ArgumentList ([string]$pattern), $options)) }
-    $script:ProtectionRegexCache = [pscustomobject]@{ Patterns = $patterns.ToArray(); Paths = $paths.ToArray() }
+    $script:ProtectionRegexCache = [pscustomobject]@{ Patterns = $patterns.ToArray(); Soft = $soft.ToArray(); Paths = $paths.ToArray() }
     return $script:ProtectionRegexCache
 }
 
@@ -145,7 +154,13 @@ function Get-AllProtectionRegexes {
     @($set.Patterns) + @($set.Paths)
 }
 
+function Get-SoftProtectionRegexes {
+    $set = Get-ProtectionRegexes
+    @($set.Soft)
+}
+
 $script:DescendantMatcherProvider = { Get-AllProtectionRegexes }
+$script:SoftDescendantMatcherProvider = { Get-SoftProtectionRegexes }
 
 function Get-DeleteDenial {
     param([string]$Path, [bool]$IsLink = $false)
@@ -545,13 +560,14 @@ function Get-PathFileProbe {
         $pending = New-Object 'System.Collections.Generic.Stack[string]'
         $pending.Push($root)
         $visited = 0
+        $entryLimit = [Math]::Max([int]$script:InUseProbeMaxEntries, [int](Get-SnapshotMaxEntries))
         while ($pending.Count -gt 0 -and $null -eq $reason) {
             if ($clock.Elapsed.TotalSeconds -gt $BudgetSeconds) { $reason = 'probe-budget'; break }
             $directory = $pending.Pop()
             try { $children = @(& $script:TreeEntryProvider $directory) }
             catch { $reason = 'probe-unreadable'; break }
             $visited += $children.Count
-            if ($visited -gt $script:InUseProbeMaxEntries) { $reason = 'probe-entries-limit'; break }
+            if ($visited -gt $entryLimit) { $reason = 'probe-entries-limit'; break }
             foreach ($child in $children) {
                 $childPath = $directory.TrimEnd([char]'\') + '\' + [string]$child.Name
                 $attributes = [int]$child.Attributes
@@ -718,6 +734,39 @@ function Get-QuarantineGuardRefusal {
     return $null
 }
 
+function ConvertTo-WildcardRegexText {
+    param([string]$Pattern)
+    '^' + [regex]::Escape($Pattern).Replace('\*', '.*').Replace('\?', '.').Replace('\[', '[') + '$'
+}
+
+function New-DeleteWalkGuard {
+    param($Snapshot, [string]$Resolved)
+    try {
+        $core = Get-DenyCore
+        if (-not $core.Valid) { return $null }
+        $normalized = ConvertTo-DenyPath -Path $Resolved
+        if (-not $normalized.Ok) { return $null }
+        $guard = New-Object FsDeleteGuard
+        foreach ($segment in @($normalized.Segments)) { $guard.AddRootSegment([string]$segment) }
+        foreach ($parts in $core.SecretParts) {
+            $texts = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($part in $parts) { $texts.Add((ConvertTo-WildcardRegexText -Pattern ([string]$part))) }
+            $guard.AddSecretPattern($texts.ToArray())
+        }
+        $set = Get-ProtectionRegexes
+        foreach ($regex in (@($set.Patterns) + @($set.Paths))) {
+            $isSoft = $false
+            foreach ($soft in @($set.Soft)) { if ([object]::ReferenceEquals($regex, $soft)) { $isSoft = $true; break } }
+            if ($isSoft) { $guard.AddSoft($regex) } else { $guard.AddHard($regex) }
+        }
+        foreach ($rel in @($Snapshot.SecretPaths)) { if ($null -ne $rel) { $guard.AllowSecret([string]$rel) } }
+        foreach ($rel in @($Snapshot.DevTreePaths)) { if ($null -ne $rel) { $guard.AllowDevTree([string]$rel) } }
+        foreach ($rel in @($Snapshot.LinkPaths)) { if ($null -ne $rel) { $guard.AllowLink([string]$rel) } }
+        return $guard
+    }
+    catch { return $null }
+}
+
 function Invoke-SafeDeleteCore {
     [CmdletBinding()]
     param(
@@ -733,6 +782,7 @@ function Invoke-SafeDeleteCore {
         [switch]$RequireFrozenList,
         [string]$ExpectedPlanSha256,
         [switch]$Stage5,
+        [string]$IrrecoverableConfirmedBy,
         $Intent = $null
     )
     $refuse = { param($Reason) New-DeleteResult -Path $Path -Status 'REFUSED' -Reason $Reason }
@@ -748,6 +798,11 @@ function Invoke-SafeDeleteCore {
         $gate = Get-PlanGateRefusal -Validated $validated -ExpectedPlanSha256 $ExpectedPlanSha256 -Stage5 ([bool]$Stage5)
         if ($null -ne $gate) { return & $refuse $gate }
         if ([string](Get-PlanField -Source $planned -Name 'action') -notin @('delete', 'empty-dir-delete')) { return & $refuse 'plan-item-not-delete' }
+        if ([string](Get-PlanField -Source $planned -Name 'recovery') -eq 'irrecoverable') {
+            $irrecoverable = Get-IrrecoverableRefusal -Action ([string](Get-PlanField -Source $planned -Name 'action')) -Rule ([string](Get-PlanField -Source $planned -Name 'rule')) -ConfirmedBy $IrrecoverableConfirmedBy
+            if ($null -ne $irrecoverable) { return & $refuse $irrecoverable }
+            if ($null -eq $Intent) { return & $refuse 'log-required' }
+        }
     }
     elseif (-not $Exempt) {
         return New-DeleteResult -Path $Path -Status 'NO-PLAN' -Reason 'a plan item or -Exempt is required'
@@ -826,21 +881,30 @@ function Invoke-SafeDeleteCore {
         if ($PSBoundParameters.ContainsKey('ExpectedPlanSha256')) { $verify.ExpectedPlanSha256 = $ExpectedPlanSha256 }
         if ($PSBoundParameters.ContainsKey('SyncRoots')) { $verify.SyncRoots = $SyncRoots }
         if ($PSBoundParameters.ContainsKey('CurrentFrozenListSha256')) { $verify.CurrentFrozenListSha256 = $CurrentFrozenListSha256 }
+        if ($PSBoundParameters.ContainsKey('IrrecoverableConfirmedBy')) { $verify.IrrecoverableConfirmedBy = $IrrecoverableConfirmedBy }
         $verdict = Test-PlanItemExecutable @verify
         if (-not $verdict.Ok) { return & $refuse ([string]$verdict.Reason) }
-        $strictRule = (@(([string]$rule) -split '[,;\s]+' | Where-Object { $_ -and $_ -cne 'secrets-accepted' })) -join ' '
+        $live = $verdict.Snapshot
+        if ($null -eq $live) { return & $refuse 'state-unknown' }
+        $strictRule = (@(Get-RuleTokens -Rule $rule | Where-Object { $_ -cne 'secrets-accepted' })) -join ' '
         $recorded = [pscustomobject]@{
-            Kind           = [string](Get-PlanField -Source $planned -Name 'kind')
-            Unverifiable   = [int](Get-PlanField -Source $planned -Name 'unverifiable')
-            SecretShaped   = [int](Get-PlanField -Source $planned -Name 'secret_shaped')
-            LinksInside    = [int](Get-PlanField -Source $planned -Name 'links_inside')
-            ProtectedCount = [int](Get-PlanField -Source $planned -Name 'protected_count')
+            Kind               = [string](Get-PlanField -Source $planned -Name 'kind')
+            Unverifiable       = [int](Get-PlanField -Source $planned -Name 'unverifiable')
+            SecretShaped       = [int](Get-PlanField -Source $planned -Name 'secret_shaped')
+            LinksInside        = [int](Get-PlanField -Source $planned -Name 'links_inside')
+            ProtectedCount     = [int](Get-PlanField -Source $planned -Name 'protected_count')
+            ProtectedHardCount = [int]$live.ProtectedHardCount
+            DevTreeCount       = [int]$live.DevTreeCount
+            SecretSetSha256    = $live.SecretSetSha256
+            DevTreeSetSha256   = $live.DevTreeSetSha256
         }
         $strict = Get-DescendantRefusal -Snapshot $recorded -Rule $strictRule
         if ($null -ne $strict) { return & $refuse $strict }
+        $walkSource = $live
     }
     else {
         $snapshot = Get-PathSnapshot -Path $resolved -ExtraDeny $script:ProtectedLiterals
+        $walkSource = $snapshot
         if ($snapshot.State -ne 'present') { return & $refuse $(if ($snapshot.Kind -eq 'directory') { 'unverifiable-descendants' } else { 'state-unknown' }) }
         $refusal = Get-DescendantRefusal -Snapshot $snapshot -Rule ''
         if ($null -ne $refusal) { return & $refuse $refusal }
@@ -851,6 +915,12 @@ function Invoke-SafeDeleteCore {
         if ($null -eq $newest -or $newest -ge $now.AddDays(-$minimumAge)) { return & $refuse 'exempt-age' }
     }
 
+    $guard = $null
+    if ([string]$walkSource.Kind -eq 'directory') {
+        $guard = New-DeleteWalkGuard -Snapshot $walkSource -Resolved $resolved
+        if ($null -eq $guard) { return & $refuse 'state-unknown' }
+    }
+
     if ($null -ne $Intent) {
         try { Write-ExecutionIntent -Intent $Intent }
         catch { return & $refuse 'intent-not-logged' }
@@ -859,7 +929,7 @@ function Invoke-SafeDeleteCore {
     $action = 'delete'
     if ($null -ne $planned) { $action = [string](Get-PlanField -Source $planned -Name 'action') }
     $outcome = $null
-    try { $outcome = [FsSafe]::Delete($probe, $resolved, ($action -eq 'empty-dir-delete')) }
+    try { $outcome = [FsSafe]::Delete($probe, $resolved, ($action -eq 'empty-dir-delete'), $guard) }
     catch { $outcome = $null }
     $after = Get-PathState -Path $resolved
     $deleted = $null -ne $outcome -and $outcome.Deleted
@@ -922,6 +992,7 @@ function Invoke-SafeDelete {
         [switch]$RequireFrozenList,
         [string]$ExpectedPlanSha256,
         [switch]$Stage5,
+        [string]$IrrecoverableConfirmedBy,
         $ExecutionLog = $null,
         [string]$Lot = 'unassigned'
     )
@@ -940,9 +1011,13 @@ function Invoke-SafeDelete {
     $planItem = Get-ExecutionLogPlanItem -Plan $Plan -ItemId $ItemId
     $bytes = $null
     $backup = ''
+    $confirmation = ''
     if ($null -ne $planItem) {
         $bytes = Get-PlanField -Source $planItem -Name 'bytes'
         $backup = [string](Get-PlanField -Source $planItem -Name 'backup')
+        if ([string](Get-PlanField -Source $planItem -Name 'recovery') -eq 'irrecoverable' -and $null -eq (Get-ConfirmerProblem -Text $IrrecoverableConfirmedBy)) {
+            $confirmation = 'irrecoverable-confirmed-by: ' + (ConvertTo-ConfirmerText -Text $IrrecoverableConfirmedBy)
+        }
     }
     $stopped = $true
     $runWide = $planSha.Length -eq 0
@@ -951,10 +1026,15 @@ function Invoke-SafeDelete {
         $result = New-DeleteResult -Path $Path -Status 'REFUSED' -Reason 'batch-stopped'
         return Register-ExecutionOutcome -Result $result -Log $ExecutionLog -Lot $Lot -Action 'delete' -Status 'refused' -Path $Path -Bytes $bytes -Backup $backup -Reason 'batch-stopped' -PlanItemId $ItemId -PlanSha256 $planSha -RunWide:$runWide
     }
-    $intent = New-ExecutionIntent -Log $ExecutionLog -Lot $Lot -Action 'delete' -Path $Path -Bytes $bytes -Backup $backup -PlanItemId $ItemId -PlanSha256 $planSha
+    $intentReason = 'attempt'
+    if ($confirmation.Length -gt 0) { $intentReason = 'attempt; ' + $confirmation }
+    $intent = New-ExecutionIntent -Log $ExecutionLog -Lot $Lot -Action 'delete' -Path $Path -Bytes $bytes -Backup $backup -PlanItemId $ItemId -PlanSha256 $planSha -Reason $intentReason
     $forward['Intent'] = $intent
     $result = Invoke-SafeDeleteCore @forward
     $mapped = ConvertTo-DeleteLogStatus -Status ([string]$result.Status) -Reason ([string]$result.Reason)
+    if ($confirmation.Length -gt 0 -and $intent.Written) {
+        $mapped.Reason = $(if ([string]::IsNullOrEmpty([string]$mapped.Reason)) { $confirmation } else { [string]$mapped.Reason + '; ' + $confirmation })
+    }
     $attemptId = ''
     if ($intent.Written) { $attemptId = $intent.AttemptId }
     if (-not [string]::IsNullOrEmpty([string]$result.MovedTo)) { $backup = [string]$result.MovedTo }

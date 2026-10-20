@@ -270,11 +270,15 @@ The command refuses, before any bundle:
   `git branch -d`) are manual by definition and never executed;
 - an item that no longer classifies as `safe` (never-list, worktree, open PR,
   rule) or whose ref is not at the approved OID. The item is written to the log
-  as `refused`, and nothing is bundled or deleted.
+  as `refused`, and nothing is bundled or deleted. The only relaxation is an
+  owner order (rule 5, below), which waives the merge proof and nothing else.
 
 Order of every deletion, enforced by `delete`: plan check, live-session guard,
 `git bundle create` for all refs, `git bundle verify`, `git bundle list-heads`
-(every ref and SHA must be listed), a manifest next to the bundle (ref, SHA,
+(every ref and SHA must be listed), a restore test that fetches every bundled
+ref into a throwaway bare repository under the cold storage root and requires
+every OID to match (the bundle stays in place if it fails, and nothing is
+deleted), a manifest next to the bundle (ref, SHA,
 `headRefOid`, plan item id, size and sha256 of the bundle, the plan hash and
 the guard confirmation), and only then the deletion, item by item. For each
 item the log receives an `attempt` line before the ref is touched and a
@@ -313,6 +317,77 @@ and the step of the plan is `update-ref`.
 A branch without an `approved` item in a verified plan is never deleted, and
 the OID in the item is the one the bundle lists.
 
+### Rule 5: owner order
+
+Rules 1 to 4 prove that a branch is merged. Some branches the owner wants gone
+can never pass them: a colleague's branch with commits that are not in the
+base, archived work, or any branch of a repository without a PR lookup (a
+Bitbucket remote, or `gh` failing). Rule 5 lets the owner order such a
+deletion consciously, inside the signed plan, and changes nothing else.
+
+- **Tokens.** The plan item's `rule` text is a token list separated by
+  whitespace, commas or semicolons, compared exactly and with letter case.
+  `owner-order` marks the item as an owner order. `no-pr-lookup` is honoured
+  only next to `owner-order`. On an item that carries `owner-order`, every
+  other token must be `no-pr-lookup` or a token another rule already defines
+  (`links-unlinked`, `irrecoverable-accepted`, `secrets-accepted[:<hash>]`,
+  `devtree-accepted[:<hash>]`, `artifact-of:<id>`); any other word refuses
+  the whole plan with `rule-token-unknown:<id>`, so a note such as
+  `not an owner-order` can never grant one. Only `git-update-ref-delete` and
+  `git-push-delete` items read the tokens; on any other action they are
+  ignored, and `git-branch-delete` stays a manual action. The tokens are part
+  of the plan, so they change `plan_sha256`: adding one after approval is a
+  hash mismatch.
+- **Classification still runs.** An owner-ordered item is classified like any
+  other, and its result is kept as evidence (`evidence` in the manifest). If it
+  classifies `safe`, it keeps its rule 1 to 4 and the token has no effect. If
+  it does not, the item becomes rule 5 (`delete_flag` `-D`, `owner_order:
+  true`) only when the classifier's guards ran and passed and it stopped at the
+  merge evidence; the waived part is the merge proof alone.
+- **What it never overrides.** The never-list (protected names such as `main`,
+  `master`, `dev`, `develop`, `dev-*`, `release/*`, `release-*`, `epic/*` and
+  `config.protected_branches`, which `delete` reads from
+  `config/maintenance.json` and merges with `--protected`; the base branch;
+  the remote's default branch, read from `refs/remotes/<remote>/HEAD` when it
+  is set; a name that differs only in case from a ref or a protected name; a
+  branch checked out in any worktree, or the target of a rebase or bisect in
+  progress in the main worktree or any linked one; the head or base of an open
+  PR the lookup reports; a dependabot branch with an open PR), a ref that is
+  missing, a ref whose OID differs from `approved_identity`, a ref listing,
+  worktree, base or ancestry check that failed or could not run (an unreadable
+  worktree state file counts as failed), PR data that contradicts the branch
+  name, and a shallow repository (`shallow-repository`: its bundle cannot be
+  restored).
+- **PR lookup.** The lookup asks twice, for the branch as head and as base. If
+  either answer is missing, the lookup counts as unavailable, but an open PR
+  in the half that answered still refuses the item. An unavailable lookup
+  refuses the item with `PR lookup unavailable` unless its `rule` also carries
+  `no-pr-lookup`. That token is honoured only when the lookup really is
+  unavailable while the plan is prepared: if the lookup answers, the waiver is
+  dropped (`no_pr_lookup: false`), the normal PR guard applies, and a lookup
+  that fails later at run time aborts the item. With the waiver in force, no
+  PR check runs for that item: an open PR that the forge cannot report is not
+  seen, which is exactly what the owner accepted. If the lookup happens to
+  answer at run time, an open or new PR still stops the item.
+- **Same execution.** The cold storage gate, `git bundle create` for every ref
+  of the batch, `git bundle verify`, `git bundle list-heads`, the restore test,
+  the manifest re-read, the live-session guard for local branches, the
+  OID-pinned `git update-ref -d`, the lease-pinned push for remote branches,
+  the `attempt` and `result` lines in the execution log, the stop at the first
+  failure and the batch size all apply unchanged. Rule 5 needs no
+  `headRefOid`. Each manifest entry records `rule`, `owner_order`,
+  `no_pr_lookup` and the classification `evidence`. Rule 5 is accepted only
+  from a plan item that carries the token: the planner and the executor refuse
+  a rule 5 entry whose approval lacks the owner order.
+
+A branch with commits outside the base is only recoverable from the bundle
+after a rule 5 deletion. The bundle lists each ref under its full name:
+restore a local branch with `git fetch <bundle> refs/heads/<name>:refs/heads/<name>`,
+and a remote branch with
+`git fetch <bundle> refs/remotes/<remote>/<name>:refs/heads/<name>`, then push
+that branch back to the remote. A shallow repository is refused before any
+bundle, because a bundle made from it lacks the history it would need.
+
 ## Step 5c: remote branches
 
 Same classification, with `--remote origin` (the base is the remote base, for
@@ -347,7 +422,9 @@ log is a run of its own, as in step 5b. The items are `git-push-delete`, with `p
 remote-tracking ref after the fetch. Each push gets its `attempt` and `result`
 lines in the execution log (`failed` once the push was issued, `refused` when a
 precondition such as an open PR stops it first), and the first item that is not
-`ok` halts the batch. A remote name that starts with `-` or contains anything
+`ok` halts the batch. An owner order (rule 5, step 5b) works the same way for a
+remote branch; on a remote without a PR lookup, such as Bitbucket, the item
+needs the `no-pr-lookup` token too. A remote name that starts with `-` or contains anything
 but letters, digits, `.`, `_` and `-` is refused before any git call, and a
 remote branch name that differs only in letter case from the ref the remote
 lists, or from a protected name (`Release/2026` against `release/*`), is

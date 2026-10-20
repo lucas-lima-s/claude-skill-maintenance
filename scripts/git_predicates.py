@@ -29,6 +29,29 @@ BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@+-]*\Z")
 REMOTE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 NEVER_NAME_PATTERNS = ("main", "master", "dev", "develop", "dev-*", "release/*", "release-*", "epic/*")
 DEFAULT_PRESERVED = ("main", "master", "dev")
+STAGE_GUARD = "guard"
+STAGE_LOOKUP_UNAVAILABLE = "lookup-unavailable"
+STAGE_ERROR = "error"
+STAGE_EVIDENCE = "evidence"
+OWNER_ORDER_RULE = 5
+OWNER_ORDER_TOKEN = "owner-order"
+NO_PR_LOOKUP_TOKEN = "no-pr-lookup"
+RULE_TOKEN_SPLIT = re.compile(r"[,;\s]+")
+KNOWN_RULE_TOKENS = frozenset(
+    {
+        OWNER_ORDER_TOKEN,
+        NO_PR_LOOKUP_TOKEN,
+        "links-unlinked",
+        "irrecoverable-accepted",
+        "secrets-accepted",
+        "devtree-accepted",
+    }
+)
+KNOWN_RULE_TOKEN_PREFIXES = ("secrets-accepted:", "devtree-accepted:", "artifact-of:")
+CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "maintenance.json"
+SHALLOW_CODE = "shallow-repository"
+IN_PROGRESS_REF_FILES = ("rebase-merge/head-name", "rebase-apply/head-name")
+IN_PROGRESS_NAME_FILES = ("BISECT_START",)
 DENYCORE_PATH = Path(__file__).resolve().parent / "denycore.json"
 SECRET_NAME_FLOOR = (
     ".ssh",
@@ -278,11 +301,104 @@ def linked_worktrees(repo: str | Path, git: GitRunner = run_git) -> list[dict[st
     return entries
 
 
+def _worktree_git_dirs(repo: str | Path, git: GitRunner) -> list[Path] | None:
+    common = _ok(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    if not common:
+        return None
+    root = Path(common)
+    dirs = [root]
+    linked = root / "worktrees"
+    try:
+        if linked.is_dir():
+            dirs.extend(sorted(path for path in linked.iterdir() if path.is_dir()))
+    except OSError:
+        return None
+    return dirs
+
+
+def _read_state(path: Path) -> str | None:
+    try:
+        return path.read_bytes().decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _state_branches(git_dir: Path) -> set[str] | None:
+    found: set[str] = set()
+    for name in ("HEAD", *IN_PROGRESS_REF_FILES, *IN_PROGRESS_NAME_FILES):
+        path = git_dir / name
+        try:
+            present = path.exists()
+        except OSError:
+            return None
+        if not present:
+            continue
+        text = _read_state(path)
+        if text is None:
+            return None
+        if name == "HEAD":
+            if text.startswith("ref: refs/heads/"):
+                found.add(text[len("ref: ") :])
+            continue
+        if text.startswith("refs/heads/"):
+            found.add(text)
+        elif name in IN_PROGRESS_NAME_FILES and text and not OID_PATTERN.match(text):
+            found.add(f"refs/heads/{text}")
+    return found
+
+
 def branches_in_use(repo: str | Path, git: GitRunner = run_git) -> set[str] | None:
     entries = linked_worktrees(repo, git)
     if entries is None:
         return None
-    return {entry["branch"] for entry in entries if entry.get("branch")}
+    used = {entry["branch"] for entry in entries if entry.get("branch")}
+    git_dirs = _worktree_git_dirs(repo, git)
+    if git_dirs is None:
+        return None
+    for git_dir in git_dirs:
+        state = _state_branches(git_dir)
+        if state is None:
+            return None
+        used |= state
+    return used
+
+
+def is_shallow(repo: str | Path, git: GitRunner = run_git) -> bool | None:
+    value = _ok(git(repo, "rev-parse", "--is-shallow-repository"))
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    return None
+
+
+def remote_default_branch(repo: str | Path, remote: str, git: GitRunner = run_git) -> str | None:
+    if not _valid_remote(remote):
+        return None
+    prefix = f"refs/remotes/{remote}/"
+    value = _ok(git(repo, "symbolic-ref", "--quiet", f"{prefix}HEAD"))
+    if value and value.startswith(prefix):
+        return value[len(prefix) :]
+    return None
+
+
+def load_protected_branches(path: str | Path | None = None) -> list[str]:
+    source = Path(path) if path is not None else CONFIG_PATH
+    try:
+        if not source.is_file():
+            return []
+        text = source.read_bytes().decode("utf-8-sig")
+        data = json.loads(text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"maintenance config unreadable ({type(exc).__name__})") from exc
+    if not isinstance(data, dict):
+        raise ValueError("maintenance config is not an object")
+    names = data.get("protected_branches", [])
+    if names is None:
+        return []
+    if not isinstance(names, list) or not all(isinstance(name, str) and name.strip() for name in names):
+        raise ValueError("maintenance config protected_branches is not a list of names")
+    return [name.strip() for name in names]
 
 
 def _blank(branch: str, ref: str) -> dict[str, Any]:
@@ -791,82 +907,115 @@ def classify_branch(
     git: GitRunner = run_git,
     scratch: ScratchPolicy | None = None,
 ) -> dict[str, Any]:
+    result, _stage = classify_branch_staged(
+        repo,
+        branch,
+        base,
+        pr_lookup,
+        remote=remote,
+        protected=protected,
+        preserved=preserved,
+        git=git,
+        scratch=scratch,
+    )
+    return result
+
+
+def classify_branch_staged(
+    repo: str | Path,
+    branch: str,
+    base: str,
+    pr_lookup: PrLookup,
+    *,
+    remote: str | None = None,
+    protected: Sequence[str] = (),
+    preserved: Sequence[str] = DEFAULT_PRESERVED,
+    git: GitRunner = run_git,
+    scratch: ScratchPolicy | None = None,
+) -> tuple[dict[str, Any], str]:
     ref = f"refs/remotes/{remote}/{branch}" if remote else f"refs/heads/{branch}"
     result = _blank(branch, ref)
     if not _valid_name(branch) or (remote is not None and not _valid_remote(remote)):
-        return _pending(result, "unsupported branch name")
+        return _pending(result, "unsupported branch name"), STAGE_GUARD
     base_short = _short_name(base, remote)
     never = _never_name_reason(branch, base_short, protected)
     listed = _list_refs(git, repo, f"refs/remotes/{remote}/" if remote else "refs/heads/")
     if listed is None:
-        return _pending(result, "ref listing unavailable")
+        return _pending(result, "ref listing unavailable"), STAGE_GUARD
     variants = _case_variants(listed, ref)
     if ref not in listed:
         if variants:
-            return _pending(result, f"never: the name differs only in case from the existing ref {variants[0]}", True)
+            reason = f"never: the name differs only in case from the existing ref {variants[0]}"
+            return _pending(result, reason, True), STAGE_GUARD
         if never:
-            return _pending(result, never, never=True)
-        return _pending(result, "branch ref not found")
+            return _pending(result, never, never=True), STAGE_GUARD
+        return _pending(result, "branch ref not found"), STAGE_GUARD
     if variants:
-        return _pending(result, f"never: another ref differs only in case ({variants[0]})", never=True)
+        return _pending(result, f"never: another ref differs only in case ({variants[0]})", never=True), STAGE_GUARD
     tip = _resolve(git, repo, ref)
     if tip is None or tip != listed[ref]:
-        return _pending(result, "branch ref not found")
+        return _pending(result, "branch ref not found"), STAGE_GUARD
     result["tip_oid"] = tip
     result.update(_last_commit(git, repo, tip))
     base_oid = _resolve(git, repo, base)
     if base_oid is None:
-        return _pending(result, "base ref not resolvable")
+        return _pending(result, "base ref not resolvable"), STAGE_GUARD
     if never:
-        return _pending(result, never, never=True)
+        return _pending(result, never, never=True), STAGE_GUARD
     if remote is None:
         used = branches_in_use(repo, git)
         if used is None:
-            return _pending(result, "worktree list unavailable")
+            return _pending(result, "worktree list unavailable"), STAGE_GUARD
         if _in_use(used, ref):
-            return _pending(result, "never: checked out in a worktree", never=True)
+            return _pending(result, "never: checked out in a worktree", never=True), STAGE_GUARD
 
     heads = pr_lookup(repo, head=branch)
     opened_as_base = pr_lookup(repo, base=branch)
     if heads is None or opened_as_base is None:
-        return _pending(result, "PR lookup unavailable")
+        open_heads = [pr for pr in heads or [] if _state(pr) == "OPEN"]
+        open_bases = [pr for pr in opened_as_base or [] if _state(pr) == "OPEN"]
+        if open_heads:
+            return _pending(result, f"never: head of an open PR (#{open_heads[0].get('number')})", True), STAGE_GUARD
+        if open_bases:
+            return _pending(result, f"never: base of an open PR (#{open_bases[0].get('number')})", True), STAGE_GUARD
+        return _pending(result, "PR lookup unavailable"), STAGE_LOOKUP_UNAVAILABLE
     if any(pr.get("headRefName") not in (None, branch) for pr in heads):
-        return _pending(result, "PR data contradicts the branch name")
+        return _pending(result, "PR data contradicts the branch name"), STAGE_ERROR
     result["pr_numbers"] = sorted(pr["number"] for pr in heads if "number" in pr)
     open_heads = [pr for pr in heads if _state(pr) == "OPEN"]
     if open_heads:
         label = "dependabot branch with an open PR" if branch.startswith("dependabot/") else "head of an open PR"
-        return _pending(result, f"never: {label} (#{open_heads[0].get('number')})", never=True)
+        return _pending(result, f"never: {label} (#{open_heads[0].get('number')})", never=True), STAGE_GUARD
     open_bases = [pr for pr in opened_as_base if _state(pr) == "OPEN"]
     if open_bases:
-        return _pending(result, f"never: base of an open PR (#{open_bases[0].get('number')})", never=True)
+        return _pending(result, f"never: base of an open PR (#{open_bases[0].get('number')})", never=True), STAGE_GUARD
 
     ancestor = _is_ancestor(git, repo, tip, base_oid)
     if ancestor is True:
-        return _safe(result, 1, "tip is an ancestor of the base")
+        return _safe(result, 1, "tip is an ancestor of the base"), STAGE_EVIDENCE
     if ancestor is None:
-        return _pending(result, "ancestry check failed")
+        return _pending(result, "ancestry check failed"), STAGE_ERROR
 
     merged = [pr for pr in heads if _state(pr) == "MERGED"]
     if not merged:
         equivalent = squash_equivalent(repo, base_oid, tip, git, scratch)
         if equivalent is True:
-            return _pending(result, "patch-equivalent in the base but no merged PR proves the content")
-        return _pending(result, "no merged PR and the tip is not an ancestor of the base")
+            return _pending(result, "patch-equivalent in the base but no merged PR proves the content"), STAGE_EVIDENCE
+        return _pending(result, "no merged PR and the tip is not an ancestor of the base"), STAGE_EVIDENCE
     preserved_set = set(preserved) | {base_short}
     tips = _preserved_tips(git, repo, preserved_set, remote, base_oid)
     if tips is None:
-        return _pending(result, "preserved refs could not be listed")
+        return _pending(result, "preserved refs could not be listed"), STAGE_ERROR
     integrated = [pr for pr in merged if _integrated(pr, repo, pr_lookup, preserved_set, tips, git)]
     if not integrated:
-        return _pending(result, "merged PR is not integrated into a preserved base")
+        return _pending(result, "merged PR is not integrated into a preserved base"), STAGE_EVIDENCE
     reasons = []
     for pr in integrated:
         ok, reason = _evaluate_pr(result, pr, repo, base_oid, tip, git, scratch)
         if ok:
-            return result
+            return result, STAGE_EVIDENCE
         reasons.append(reason)
-    return _pending(result, "; ".join(dict.fromkeys(reasons)))
+    return _pending(result, "; ".join(dict.fromkeys(reasons))), STAGE_EVIDENCE
 
 
 def _utc_stamp() -> str:
@@ -934,7 +1083,23 @@ def plan_branch_deletion(
     for entry in classifications:
         branch = str(entry.get("branch"))
         oid = entry.get("tip_oid")
-        if entry.get("status") != "safe" or entry.get("never") or entry.get("rule") not in (1, 2, 3, 4):
+        approved = approved_items.get(str(entry.get("ref")))
+        owner_order = entry.get("rule") == OWNER_ORDER_RULE
+        if owner_order:
+            if (
+                entry.get("status") != "owner-order"
+                or entry.get("never")
+                or entry.get("owner_order") is not True
+                or approval is None
+                or not isinstance(approved, Mapping)
+                or approved.get("owner_order") is not True
+            ):
+                errors.append(f"{branch}: rule 5 requires an owner order in the approved plan")
+                continue
+            if bool(entry.get("no_pr_lookup")) != bool(approved.get("no_pr_lookup")):
+                errors.append(f"{branch}: the PR lookup waiver differs from the approved plan")
+                continue
+        elif entry.get("status") != "safe" or entry.get("never") or entry.get("rule") not in (1, 2, 3, 4):
             errors.append(f"{branch}: not classified safe")
             continue
         if entry.get("delete_flag") not in ("-d", "-D") or not isinstance(oid, str) or not OID_PATTERN.match(oid):
@@ -958,10 +1123,9 @@ def plan_branch_deletion(
         if _case_variants(listed_refs, ref):
             errors.append(f"{branch}: another ref differs only in case")
             continue
-        if entry["rule"] != 1 and not entry.get("head_ref_oid"):
+        if entry["rule"] not in (1, OWNER_ORDER_RULE) and not entry.get("head_ref_oid"):
             errors.append(f"{branch}: rule {entry['rule']} requires a headRefOid")
             continue
-        approved = approved_items.get(ref)
         if approval is not None and (not isinstance(approved, Mapping) or approved.get("oid") != oid):
             errors.append(f"{branch}: the approved identity differs from the classified OID")
             continue
@@ -977,8 +1141,13 @@ def plan_branch_deletion(
                     "method": "update-ref" if scope == "local" else "push-delete",
                     "pr_numbers": list(entry.get("pr_numbers", [])),
                     "plan_item_id": approved.get("id") if isinstance(approved, Mapping) else None,
+                    "owner_order": owner_order,
+                    "no_pr_lookup": owner_order and bool(entry.get("no_pr_lookup")),
+                    "evidence": entry.get("reason") or None,
                 }
             )
+    if any(item["rule"] == OWNER_ORDER_RULE for item in items) and is_shallow(repo_path, git) is not False:
+        errors.append(SHALLOW_CODE)
     bundle = backup / f"{stamp or _utc_stamp()}-{scope}.bundle"
     manifest = Path(f"{bundle}.manifest.json")
     refs = [item["ref"] for item in items]
@@ -991,6 +1160,7 @@ def plan_branch_deletion(
             {"step": "bundle", "argv": ["git", "-C", repo_arg, "bundle", "create", str(bundle), *refs]},
             {"step": "verify", "argv": ["git", "-C", repo_arg, "bundle", "verify", str(bundle)]},
             {"step": "list-heads", "argv": ["git", "-C", repo_arg, "bundle", "list-heads", str(bundle)]},
+            {"step": "restore-test", "refs": refs},
             {"step": "manifest", "path": str(manifest)},
         ]
     )
@@ -1078,6 +1248,7 @@ def delete_remote_branch(
     known_pr_numbers: Iterable[Any] = (),
     protected: Sequence[str] = (),
     git: GitRunner = run_git,
+    pr_lookup_waived: bool = False,
 ) -> dict[str, Any]:
     full = f"refs/heads/{branch}"
     outcome: dict[str, Any] = {"ok": False, "ref": full, "oid": oid, "reason": "", "halt": False, "mutated": False}
@@ -1088,17 +1259,9 @@ def delete_remote_branch(
     if never:
         outcome["reason"] = never
         return outcome
-    heads = pr_lookup(repo, head=branch)
-    bases = pr_lookup(repo, base=branch)
-    if heads is None or bases is None:
-        outcome.update(reason="PR lookup unavailable", halt=True)
-        return outcome
-    known = set(known_pr_numbers)
-    if any(_state(pr) == "OPEN" for pr in [*heads, *bases]):
-        outcome.update(reason="an open PR uses the branch as head or base", halt=True)
-        return outcome
-    if any(pr.get("number") not in known for pr in heads):
-        outcome.update(reason="a new PR uses the same branch", halt=True)
+    blocker = _pr_blocker(repo, {"branch": branch, "pr_numbers": list(known_pr_numbers)}, pr_lookup, pr_lookup_waived)
+    if blocker:
+        outcome.update(reason=blocker, halt=True)
         return outcome
     before = _remote_heads(git, repo, remote)
     if before is None:
@@ -1168,6 +1331,7 @@ def delete_remote_branches(
                 known_pr_numbers=item.get("pr_numbers", ()),
                 protected=protected,
                 git=git,
+                pr_lookup_waived=item.get("rule") == OWNER_ORDER_RULE and item.get("no_pr_lookup") is True,
             )
             summary["results"].append(outcome)
             if outcome["ok"]:
@@ -1446,12 +1610,24 @@ def load_approved_plan(path: str | Path, expected_sha256: str) -> dict[str, Any]
     return plan
 
 
-def approved_git_items(plan: Mapping[str, Any], scope: str, remote: str) -> list[dict[str, str]]:
+def rule_tokens(rule: Any) -> set[str]:
+    if not isinstance(rule, str):
+        return set()
+    return {token for token in RULE_TOKEN_SPLIT.split(rule) if token}
+
+
+def _known_rule_token(token: str) -> bool:
+    if token in KNOWN_RULE_TOKENS:
+        return True
+    return any(token.startswith(prefix) and len(token) > len(prefix) for prefix in KNOWN_RULE_TOKEN_PREFIXES)
+
+
+def approved_git_items(plan: Mapping[str, Any], scope: str, remote: str) -> list[dict[str, Any]]:
     action = "git-update-ref-delete" if scope == "local" else "git-push-delete"
     prefix = "refs/heads/" if scope == "local" else f"refs/remotes/{remote}/"
     if scope not in ("local", "remote") or not _valid_remote(remote):
         raise PlanRefusal("scope-invalid")
-    selected: list[dict[str, str]] = []
+    selected: list[dict[str, Any]] = []
     refs: set[str] = set()
     for item in plan["items"]:
         if item["action"] != action or item["decision"] != "approved":
@@ -1468,8 +1644,46 @@ def approved_git_items(plan: Mapping[str, Any], scope: str, remote: str) -> list
         if ref in refs:
             raise PlanRefusal(f"item-duplicate-ref:{label}")
         refs.add(ref)
-        selected.append({"id": label, "ref": ref, "branch": ref[len(prefix) :], "oid": identity})
+        tokens = rule_tokens(item["rule"])
+        owner_order = OWNER_ORDER_TOKEN in tokens
+        if owner_order and any(not _known_rule_token(token) for token in tokens):
+            raise PlanRefusal(f"rule-token-unknown:{label}")
+        selected.append(
+            {
+                "id": label,
+                "ref": ref,
+                "branch": ref[len(prefix) :],
+                "oid": identity,
+                "owner_order": owner_order,
+                "no_pr_lookup": owner_order and NO_PR_LOOKUP_TOKEN in tokens,
+            }
+        )
     return selected
+
+
+def _owner_order_entry(
+    classified: dict[str, Any], stage: str, item: Mapping[str, Any], default_branch: str | None = None
+) -> dict[str, Any] | str:
+    if classified.get("never"):
+        return classified["reason"] or "never"
+    if default_branch is not None and str(item["branch"]).casefold() == default_branch.casefold():
+        return f"never: default branch of the remote ({default_branch})"
+    if stage == STAGE_LOOKUP_UNAVAILABLE:
+        if not item.get("no_pr_lookup"):
+            return classified["reason"] or "PR lookup unavailable"
+    elif stage != STAGE_EVIDENCE:
+        return classified["reason"] or "not eligible for an owner order"
+    entry = dict(classified)
+    entry.update(
+        rule=OWNER_ORDER_RULE,
+        delete_flag="-D",
+        status="owner-order",
+        never=False,
+        owner_order=True,
+        no_pr_lookup=stage == STAGE_LOOKUP_UNAVAILABLE and bool(item.get("no_pr_lookup")),
+        reason=f"owner order; classification: {classified['reason'] or classified['status']}",
+    )
+    return entry
 
 
 LOG_FILE_NAME = "execution-log.jsonl"
@@ -1701,9 +1915,10 @@ def prepare_approved_deletion(
         }
     entries: list[dict[str, Any]] = []
     refusals: list[dict[str, Any]] = []
-    approval_items: dict[str, dict[str, str]] = {}
+    approval_items: dict[str, dict[str, Any]] = {}
+    default_branch = remote_default_branch(repo, remote, git) if any(item["owner_order"] for item in wanted) else None
     for item in wanted:
-        classified = classify_branch(
+        classified, stage = classify_branch_staged(
             repo,
             item["branch"],
             base,
@@ -1713,15 +1928,31 @@ def prepare_approved_deletion(
             git=git,
             scratch=scratch,
         )
-        if classified["status"] != "safe" or classified["ref"] != item["ref"]:
+        owner_ordered = item["owner_order"] is True and classified["status"] != "safe"
+        if classified["ref"] != item["ref"] or (classified["status"] != "safe" and not owner_ordered):
             refusals.append({"id": item["id"], "ref": item["ref"], "reason": classified["reason"] or "not safe"})
-        elif classified["tip_oid"] != item["oid"]:
+            continue
+        if owner_ordered and (classified.get("never") or classified["tip_oid"] is None):
+            refusals.append({"id": item["id"], "ref": item["ref"], "reason": classified["reason"] or "not safe"})
+            continue
+        if classified["tip_oid"] != item["oid"]:
             refusals.append(
                 {"id": item["id"], "ref": item["ref"], "reason": "the approved identity differs from the current ref"}
             )
-        else:
-            entries.append(classified)
-            approval_items[item["ref"]] = {"id": item["id"], "oid": item["oid"]}
+            continue
+        entry: dict[str, Any] | str = classified
+        if owner_ordered:
+            entry = _owner_order_entry(classified, stage, item, default_branch)
+            if isinstance(entry, str):
+                refusals.append({"id": item["id"], "ref": item["ref"], "reason": entry})
+                continue
+        entries.append(entry)
+        approved: dict[str, Any] = {"id": item["id"], "oid": item["oid"]}
+        if owner_ordered:
+            approved["owner_order"] = True
+            if entry["no_pr_lookup"]:
+                approved["no_pr_lookup"] = True
+        approval_items[item["ref"]] = approved
     approval = {"plan_sha256": str(approved_plan["plan_sha256"]).lower(), "items": approval_items}
     plan = plan_branch_deletion(
         repo,
@@ -1820,20 +2051,56 @@ def _approval_covers(approval: Any, items: Sequence[Mapping[str, Any]]) -> bool:
             return False
         if entry.get("oid") != item.get("oid") or not APPROVED_OID_PATTERN.match(str(item.get("oid"))):
             return False
+        owner_order = item.get("rule") == OWNER_ORDER_RULE
+        if owner_order != (item.get("owner_order") is True):
+            return False
+        if owner_order and entry.get("owner_order") is not True:
+            return False
+        if item.get("no_pr_lookup") and (not owner_order or entry.get("no_pr_lookup") is not True):
+            return False
     return True
 
 
-def _pr_blocker(repo: str | Path, item: Mapping[str, Any], pr_lookup: PrLookup) -> str | None:
+def _pr_blocker(repo: str | Path, item: Mapping[str, Any], pr_lookup: PrLookup, waived: bool = False) -> str | None:
     heads = pr_lookup(repo, head=item["branch"])
     bases = pr_lookup(repo, base=item["branch"])
-    if heads is None or bases is None:
+    if (heads is None or bases is None) and not waived:
         return "PR lookup unavailable"
-    if any(_state(pr) == "OPEN" for pr in [*heads, *bases]):
+    if any(_state(pr) == "OPEN" for pr in [*(heads or []), *(bases or [])]):
         return "an open PR uses the branch as head or base"
     known = set(item.get("pr_numbers", ()))
-    if any(pr.get("number") not in known for pr in heads):
+    if any(pr.get("number") not in known for pr in heads or []):
         return "a new PR uses the same branch"
     return None
+
+
+def bundle_restore_test(
+    bundle: Path, items: Sequence[Mapping[str, Any]], cold_root: Path, git: GitRunner = run_git
+) -> str | None:
+    try:
+        scratch = Path(tempfile.mkdtemp(prefix="restore-test-", dir=cold_root))
+    except OSError as exc:
+        return f"scratch repository could not be created ({type(exc).__name__})"
+    try:
+        target = scratch / "restore.git"
+        if git(scratch, "init", "-q", "--bare", str(target)).returncode != 0:
+            return "scratch repository could not be initialised"
+        refspecs = [f"{item['ref']}:{item['ref']}" for item in items]
+        fetched = git(target, "fetch", "-q", "--no-tags", str(bundle), *refspecs)
+        if fetched.returncode != 0:
+            return "fetch from the bundle failed"
+        restored = _list_refs(git, target, "refs/")
+        if restored is None:
+            return "restored refs could not be listed"
+        for item in items:
+            if restored.get(item["ref"]) != item["oid"]:
+                return f"{item['ref']} was not restored at its OID"
+        return None
+    finally:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(scratch, onexc=_on_rmtree_error)
+        else:
+            shutil.rmtree(scratch, onerror=_on_rmtree_error)
 
 
 def execute_deletion_plan(
@@ -1918,6 +2185,8 @@ def execute_deletion_plan(
         for item in items:
             if _resolve(git, repo, item["ref"]) != item["oid"]:
                 return abort(f"{item['branch']}: remote-tracking OID changed after fetch")
+    if any(item.get("rule") == OWNER_ORDER_RULE for item in items) and is_shallow(repo, git) is not False:
+        return abort(SHALLOW_CODE)
     bundle = Path(plan["bundle"])
     if bundle.exists():
         return abort("bundle file already exists")
@@ -1938,6 +2207,10 @@ def execute_deletion_plan(
     events.append({"event": "list-heads", "ok": complete})
     if not complete:
         return abort("bundle heads do not match the approved list")
+    restored = bundle_restore_test(bundle, items, Path(str(cold["root"])), git)
+    events.append({"event": "restore-test", "ok": restored is None})
+    if restored is not None:
+        return abort(f"bundle restore test failed: {restored}")
     size = bundle.stat().st_size
     digest = _sha256(bundle)
     manifest = {
@@ -1956,6 +2229,9 @@ def execute_deletion_plan(
                 "sha": item["oid"],
                 "head_ref_oid": item["head_ref_oid"],
                 "rule": item["rule"],
+                "owner_order": item.get("owner_order") is True,
+                "no_pr_lookup": item.get("no_pr_lookup") is True,
+                "evidence": item.get("evidence"),
                 "plan_item_id": item["plan_item_id"],
                 "bundle_bytes": size,
                 "bundle_sha256": digest,
@@ -1977,7 +2253,8 @@ def execute_deletion_plan(
             if journal.should_stop():
                 return abort(f"{label}: the execution log stopped the batch")
             if pr_lookup is not None:
-                blocker = _pr_blocker(repo, item, pr_lookup)
+                waived = item.get("rule") == OWNER_ORDER_RULE and item.get("no_pr_lookup") is True
+                blocker = _pr_blocker(repo, item, pr_lookup, waived)
                 if blocker:
                     try:
                         journal.result(item["plan_item_id"], item["ref"], "refused", blocker, str(bundle), None)
@@ -2520,6 +2797,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write("invalid remote name\n")
         return 2
     if args.command in ("classify", "delete"):
+        try:
+            configured = load_protected_branches()
+        except ValueError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 2
+        args.protected = list(dict.fromkeys([*configured, *args.protected]))
         scratch = ScratchPolicy(
             root=Path(args.scratch_clone_root) if args.scratch_clone_root else None,
             sync_roots=tuple(args.sync_root),

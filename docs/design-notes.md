@@ -133,9 +133,72 @@ filled from the owner's answer, and execution refuses any item that is not
 `approved` or whose evidence is not `ok`. Actions with no path to re-measure
 (Docker, git refs, registry keys) carry an `approved_identity` instead (an object
 id, an image id, a volume name, a cutoff time or a key path), checked by shape, so
-the thing that was approved is the thing that runs. The `irrecoverable` class
-appears in the report but never runs in this version, because every executable
-action needs a regeneration that was proven or a recovery that was tested.
+the thing that was approved is the thing that runs. An action normally needs a
+regeneration that was proven or a recovery that was tested, so the
+`irrecoverable` class is never eligible by itself; it runs only under the owner
+acceptance below.
+
+### Owner acceptance bound to the tree
+
+The descendant guards refuse a whole tree when anything inside it is
+secret-shaped or protected. That is the right default, and it also blocks
+deletions the owner did decide on: a dead project folder with a `.env`, a
+checkout whose `node_modules` or `.venv` makes every descendant protected, a
+folder whose loss cannot be undone. A bare "accept" flag would be a blank cheque:
+a tree that gained a new key file after the owner looked would be accepted too,
+which is why the old bare `secrets-accepted` token never lifted the execution
+refusal and now lifts nothing.
+
+The acceptance is therefore bound to what the owner saw. The skill walks the
+tree (names only, never contents) and hashes the sorted relative paths of every
+secret-shaped descendant, and separately of every descendant protected only by
+the four dev-environment baseline patterns. The owner's token carries that hash;
+the plan hash covers the token; the builder, `Test-PlanItemExecutable` and
+`Invoke-SafeDelete` recompute the set from the live tree and refuse on any
+difference. A changed count is caught first as `descendants-changed`, a
+same-count rename as `secrets-set-changed` or `devtree-set-changed`.
+
+The binding covers names, not contents. The tokens fix the relative paths of the
+accepted descendants and the plan item fixes the total size and the newest
+last-write time; a file rewritten in place with the same size and an older
+timestamp passes. A token is also generic for a name set: two trees with the
+same accepted names produce the same token. Both limits are deliberate (hashing
+contents would mean reading secrets), which is why the tokens are produced only
+by `Get-OwnerAcceptanceEvidence` for the folder the owner reviews.
+
+What it does not accept, by construction: a nested `.git` (history that may
+exist nowhere else), deny-core paths, anything matched by the owner's own
+`protected_paths` or `protected_patterns` (including a pattern that repeats a
+baseline one, since the owner wrote it on purpose), unrepresentable names,
+unreadable descendants and links (which keep their own `links-unlinked` rule).
+Every descendant goes through these hard checks first, also when it inherits the
+secret shape of a folder above it, so `credentials-service\.git` or a protected
+name under `.ssh` stays hard. Dev trees are soft because they are regenerable
+from a lockfile; the classification uses the identity of the baseline matcher,
+not its text, so it cannot be widened by configuration. The walk is bounded: it
+stops at `snapshot_max_entries` (at most 1,000,000), at
+`snapshot_budget_seconds` of wall-clock time, and when an accepted set passes
+1,000,000 entries, and each of those makes the tree unverifiable rather than
+partly measured. The set hash is computed incrementally over length-prefixed
+names, so no joined string is built.
+
+The last check and the delete are not atomic. To close most of that window the
+delete scans the tree once more and then walks it with the accepted name sets:
+a secret-shaped name, a hard-protected path, a dev-environment path or a link
+that the check did not see stops the walk as `tree-changed` before anything is
+removed, and the walk applies the same test to each entry it deletes, so a name
+created during the delete stops it at that point.
+
+`irrecoverable` items follow the same idea with a second gate in time. The
+`irrecoverable-accepted` token records the decision in the signed plan; the
+`-IrrecoverableConfirmedBy` text is the owner's confirmation right before that
+item runs (a free caller string, cleaned of control and format characters,
+3 to 120 characters, not checked against `decided_by`), and it is written to the
+`attempt` line of the execution log before the delete, so a crash still leaves
+the confirmation on record. A refusal never logs it. Only `delete` and
+`empty-dir-delete` accept it; a move, a Docker, registry, task or git action keeps
+refusing the class, because those executors have their own recovery story and no
+reason to bypass it.
 
 "Absent" and "access denied" are different outcomes. A collector that treats an
 error as an empty result turns every permission problem into "nothing there",
@@ -290,6 +353,23 @@ claim elsewhere in the documentation.
   `git branch -d` can be recorded in a plan; no helper runs it. The classifier
   still prints `delete_flag` as `-d` or `-D` in its output, which only names the
   equivalent typed command; renaming the field needs a code change.
+- **The owner acceptance trusts the owner's look at the lists.** The hash proves
+  the tree did not change after the token was written, not that the owner read
+  `SecretPaths` and `DevTreePaths`; the coordinator must show them. The hash
+  depends on the platform's invariant upper-casing, so a plan built in one
+  PowerShell edition and run in another may refuse a tree with unusual
+  non-ASCII names (`*-set-changed`), never accept a different one. The binding
+  covers names, size and newest last-write time, not contents.
+- **Large trees and the handle guard.** `snapshot_max_entries` raises the
+  snapshot walk up to 1,000,000 entries, and the in-use probe walks up to the
+  larger of 200,000 entries and `snapshot_max_entries`; past that the item is
+  refused as `in-use-unknown` while `in_use_guard` is on.
+- **The delete walk checks names, not every change.** It stops on a new
+  secret-shaped name, hard-protected path, dev-environment path or link, but a
+  new ordinary file created during the delete is removed with the tree.
+- **`git_predicates.py` keeps refusing `irrecoverable`.** The Python plan
+  checker of the git actions still raises `irrecoverable-not-supported`, which
+  matches the rule that only `delete` and `empty-dir-delete` accept the class.
 - **`Remove-EmptyFolders` only lists.** Each folder needs its own
   `empty-dir-delete` item, and a plan holds at most 50000 items.
 - **System tiering is not a plan action.** `powercfg`, the pagefile and the crash

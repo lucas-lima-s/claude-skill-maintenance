@@ -408,10 +408,10 @@ $out | ConvertTo-Json -Depth 3 -Compress
 @needs_windows
 def test_irrecoverable_is_refused_and_other_classes_pass(arena):
     out = run_ps(arena["scratch"], IRRECOVERABLE_SCRIPT, basic_data(arena))
-    assert out["i1"] == {"ok": False, "reason": "irrecoverable-not-supported"}
+    assert out["i1"] == {"ok": False, "reason": "irrecoverable-not-confirmed"}
     for item_id in ("r1", "c1", "q1", "n1", "n2"):
         assert out[item_id]["ok"] is True, (item_id, out[item_id])
-    assert "irrecoverable-not-supported" in out["assert_i1"]
+    assert "irrecoverable-not-confirmed" in out["assert_i1"]
     assert out["assert_r1"] == "r1"
 
 
@@ -597,7 +597,7 @@ $out | ConvertTo-Json -Compress
 @needs_windows
 def test_guarded_execution_keeps_canaries_and_removes_the_approved_item(arena):
     out = run_ps(arena["scratch"], GUARDED_PLAN_SCRIPT, basic_data(arena))
-    assert out["keep_irrecoverable"] == "irrecoverable-not-supported"
+    assert out["keep_irrecoverable"] == "irrecoverable-not-confirmed"
     assert out["keep_changed"] == "size-changed"
     assert out["remove_ok"] == ""
     assert arena["file"].read_bytes() == b"x" * 100

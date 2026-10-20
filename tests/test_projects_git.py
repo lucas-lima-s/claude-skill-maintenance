@@ -528,7 +528,7 @@ def test_plan_lists_bundle_verify_list_heads_manifest_then_delete(repo: Path, co
     assert plan["ok"] is True
     assert plan["cold_storage"]["ok"] is True
     steps = [step["step"] for step in plan["steps"]]
-    assert steps == ["bundle", "verify", "list-heads", "manifest", "delete", "delete"]
+    assert steps == ["bundle", "verify", "list-heads", "restore-test", "manifest", "delete", "delete"]
     assert plan["steps"][0]["argv"][3:6] == [
         "bundle",
         "create",
@@ -588,6 +588,7 @@ def test_apply_runs_bundle_verify_list_heads_manifest_before_any_deletion(repo: 
         "bundle",
         "verify",
         "list-heads",
+        "restore-test",
         "manifest",
         "delete",
         "delete",

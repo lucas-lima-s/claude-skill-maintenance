@@ -493,7 +493,10 @@ def normalize_candidate(raw, meas, warnings, redactor=None):
     else:
         status = declared
     if reversibility not in EXECUTABLE_REVERSIBILITY:
-        blockers.append("irrecoverable class is not executable in this version")
+        blockers.append(
+            "irrecoverable class runs only as delete or empty-dir-delete with the irrecoverable-accepted "
+            "rule token and the owner's confirmation at execution"
+        )
     if vetoes:
         blockers.append("vetoes fired: " + ", ".join(vetoes))
     if evidence == "unknown":
@@ -864,8 +867,9 @@ def render_markdown(data):
     out.append("")
     out.append(
         "Decisão do usuário e evidência técnica são estados separados. Item aprovado com evidência unknown fica "
-        "approved_blocked_by_evidence até a evidência fechar. A classe irrecoverable aparece, mas não é elegível a "
-        "execução nesta versão. Elegível é condição necessária, nunca aprovação da execução."
+        "approved_blocked_by_evidence até a evidência fechar. A classe irrecoverable aparece, mas nunca é elegível "
+        "por si: só executa como delete ou empty-dir-delete com o token irrecoverable-accepted no plano e a "
+        "confirmação do dono no momento da execução. Elegível é condição necessária, nunca aprovação da execução."
     )
     out.append("")
     out.append("## Pendências e bloqueios")

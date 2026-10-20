@@ -160,7 +160,7 @@ Match the argument case-insensitively against a scope or alias; no other name is
    execute only after the user confirms, with `Invoke-SafeDelete -Path <path>
    -Plan <plan> -ItemId <id> -ExecutionLog <log> -Lot <lot>` or the executor of
    the action. The helpers refuse a changed plan, hash or item, an item not
-   `approved`, in use or `irrecoverable`, and anything the denial core rejects
+   `approved`, in use or `irrecoverable` without the owner's confirmation, and anything the denial core rejects
    (other accounts, system roots, secret shapes, live links); the config only
    adds protections. The walk-through from `report` to a batch, the final stage
    (`-Stage5`, implying `-RequireFrozenList`) and the required execution log are

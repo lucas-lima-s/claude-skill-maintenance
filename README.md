@@ -70,7 +70,7 @@ lives in `references/<scope>.md`.
   (`SKILL.md`).
 - **Git work is never discarded.** No `git clean`, no `git gc`, no reflog
   expiry, no worktree changes. A branch is deleted only when a predicate proves
-  it merged, from an approved plan, after a verified `git bundle`, with the
+  it merged or the owner's order is bound into the plan (rule 5), from an approved plan, after a verified `git bundle`, with the
   OID-pinned `git update-ref -d refs/heads/<name> <oid>` run by
   `git_predicates.py delete`; a remote branch goes with
   `git push <remote> --delete ... --force-with-lease=<ref>:<oid>`. A typed
@@ -80,6 +80,16 @@ lives in `references/<scope>.md`.
   git branch -D is allowed only in the squash-merge section of projects.md, after a verified git bundle, rules 1 to 3 and the R rule.
 
   The skill and its helper never type it; it stays a manual action of the user.
+
+  The owner can also order a branch deleted without the merge proof (rule 5,
+  `owner-order` in the plan item's `rule`, plus `no-pr-lookup` where no PR
+  lookup exists). The order is part of the signed plan; it never overrides the
+  never-list (including `config.protected_branches`, the remote's default
+  branch and a branch under rebase or bisect), a moved OID, a shallow
+  repository or the verified and restore-tested bundle. An open PR the lookup
+  reports always refuses; with `no-pr-lookup` in force no lookup answered, so
+  an open PR on that forge is not seen (`references/projects.md`, "Rule 5:
+  owner order").
 
 - **A fixed denial core.** The delete helper refuses other accounts' profiles,
   the profile root, system roots, `Windows\Installer`, `Package Cache`,
@@ -101,6 +111,12 @@ lives in `references/<scope>.md`.
   never from the agent's recommendation. The owner confirms the plan's hash and
   the helpers refuse a different one. Every batch is also written to an
   append-only execution log that is required by default.
+- **Owner acceptance is bound to the tree.** A folder with secret-shaped names
+  or a `node_modules`/`.venv` inside is refused unless the owner accepts that
+  exact set of names, by a hash the skill computes and rechecks at execution;
+  a nested `.git` and the configured protections are never accepted. An
+  `irrecoverable` delete also needs the owner's confirmation right before it
+  runs (`SETUP.md`, section 11).
 - **Least privilege.** The skill does not pre-authorize `Bash` or `PowerShell`.
   The simulation (`report`) runs in a normal session and its only side effects
   are a fetch without prune, a throwaway clone outside every target, and the
@@ -161,6 +177,8 @@ cp config/maintenance.example.json config/maintenance.json
   "in_use_budget_seconds": 60,
   "in_use_cache_seconds": 60,
   "in_use_probe_max_files": 200,
+  "snapshot_max_entries": 200000,
+  "snapshot_budget_seconds": 600,
   "protected_paths": [],
   "protected_patterns": [],
   "root_junk_names": ["$Windows.~WS", "OneDriveTemp", "Symbols", "Config.Msi", "found.000", "msdownld.tmp", "DumpStack.log.tmp", "TMP*.tmp"],

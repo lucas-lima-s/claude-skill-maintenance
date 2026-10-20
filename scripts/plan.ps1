@@ -30,6 +30,14 @@ $script:SyncRootVariables = @('OneDrive', 'OneDriveConsumer', 'OneDriveCommercia
 $script:PlanHashHook = $null
 $script:PlanValidationCache = @{}
 $script:PlanValidationCacheLimit = 8
+$script:SnapshotMaxEntriesDefault = 200000
+$script:SnapshotMaxEntriesFloor = 1000
+$script:SnapshotMaxEntriesCeiling = 1000000
+$script:SnapshotBudgetDefault = 600
+$script:SnapshotBudgetFloor = 10
+$script:SnapshotBudgetCeiling = 7200
+$script:ConfirmerMaxLength = 120
+$script:ConfirmerMinVisible = 3
 
 function Format-PlanTimestamp {
     param([datetime]$Value)
@@ -323,22 +331,77 @@ function Test-PlanItemIdentity {
     & $result $true $null $true $approvedHash $currentHash
 }
 
+function Get-RuleTokens {
+    param([string]$Rule)
+    @(([string]$Rule) -split '[,;\s]+' | Where-Object { $_ })
+}
+
+function Test-RuleToken {
+    param([string]$Rule, [string]$Token)
+    (Get-RuleTokens -Rule $Rule) -ccontains $Token
+}
+
+function Get-BoundAcceptance {
+    param([string]$Rule, [string]$Prefix)
+    $found = $null
+    $problem = $false
+    $lead = $Prefix + ':'
+    foreach ($token in (Get-RuleTokens -Rule $Rule)) {
+        if (-not $token.StartsWith($lead, [System.StringComparison]::Ordinal)) { continue }
+        $value = $token.Substring($lead.Length)
+        if ($value -cnotmatch '^[0-9a-f]{64}$') { $problem = $true; continue }
+        if ($null -ne $found -and $found -cne $value) { $problem = $true }
+        $found = $value
+    }
+    [pscustomobject]@{
+        Present = ($problem -or $null -ne $found)
+        Valid   = (-not $problem -and $null -ne $found)
+        Sha256  = $found
+    }
+}
+
+function Test-BoundSetMatches {
+    param($Bound, [int]$Count, $Live)
+    if (-not $Bound.Valid -or $Count -le 0) { return $false }
+    $liveText = [string]$Live
+    if ($liveText -cnotmatch '^[0-9a-f]{64}$') { return $false }
+    $liveText.Equals([string]$Bound.Sha256, [System.StringComparison]::Ordinal)
+}
+
 function Get-DescendantRefusal {
     param($Snapshot, [string]$Rule)
-    if ([string]$Snapshot.Kind -ne 'directory') { return $null }
-    if ([int]$Snapshot.Unverifiable -gt 0) { return 'unverifiable-descendants' }
-    $tokens = @(([string]$Rule) -split '[,;\s]+' | Where-Object { $_ })
-    $secretsAccepted = $tokens -ccontains 'secrets-accepted'
-    $linksUnlinked = $tokens -ccontains 'links-unlinked'
-    $secrets = [int]$Snapshot.SecretShaped
-    $links = [int]$Snapshot.LinksInside
-    if ($secrets -gt 0 -and -not $secretsAccepted) { return 'secret-named-descendants' }
+    if ([string](Get-PlanField -Source $Snapshot -Name 'Kind') -ne 'directory') { return $null }
+    if ([int](Get-PlanField -Source $Snapshot -Name 'Unverifiable') -gt 0) { return 'unverifiable-descendants' }
+    $linksUnlinked = Test-RuleToken -Rule $Rule -Token 'links-unlinked'
+    $secretsBound = Get-BoundAcceptance -Rule $Rule -Prefix 'secrets-accepted'
+    $devBound = Get-BoundAcceptance -Rule $Rule -Prefix 'devtree-accepted'
+    $secrets = [int](Get-PlanField -Source $Snapshot -Name 'SecretShaped')
+    $links = [int](Get-PlanField -Source $Snapshot -Name 'LinksInside')
+    $hard = [int](Get-PlanField -Source $Snapshot -Name 'ProtectedHardCount')
+    $soft = [int](Get-PlanField -Source $Snapshot -Name 'DevTreeCount')
+    if ($secretsBound.Present) {
+        if (-not (Test-BoundSetMatches -Bound $secretsBound -Count $secrets -Live (Get-PlanField -Source $Snapshot -Name 'SecretSetSha256'))) { return 'secrets-set-changed' }
+    }
+    elseif ($secrets -gt 0) { return 'secret-named-descendants' }
     if ($links -gt 0 -and -not $linksUnlinked) { return 'links-not-unlinked' }
+    if ($hard -gt 0) { return 'protected-descendants' }
+    if ($devBound.Present) {
+        if (-not (Test-BoundSetMatches -Bound $devBound -Count $soft -Live (Get-PlanField -Source $Snapshot -Name 'DevTreeSetSha256'))) { return 'devtree-set-changed' }
+    }
+    elseif ($soft -gt 0) { return 'protected-descendants' }
     $allowed = 0
-    if ($secretsAccepted) { $allowed += $secrets }
+    if ($secretsBound.Present) { $allowed += $secrets }
     if ($linksUnlinked) { $allowed += $links }
-    if ([int]$Snapshot.ProtectedCount -gt $allowed) { return 'protected-descendants' }
+    if ($devBound.Present) { $allowed += $soft }
+    if ([int](Get-PlanField -Source $Snapshot -Name 'ProtectedCount') -gt $allowed) { return 'protected-descendants' }
     return $null
+}
+
+function Get-IrrecoverableRefusal {
+    param([string]$Action, [string]$Rule, [string]$ConfirmedBy)
+    if ($Action -notin @('delete', 'empty-dir-delete')) { return 'irrecoverable-not-supported' }
+    if (-not (Test-RuleToken -Rule $Rule -Token 'irrecoverable-accepted')) { return 'irrecoverable-not-confirmed' }
+    Get-ConfirmerProblem -Text $ConfirmedBy
 }
 
 function Get-DefaultSyncRoots {
@@ -413,19 +476,69 @@ function Get-PlanFieldNames {
     return @($Source.PSObject.Properties | ForEach-Object { $_.Name })
 }
 
+function Get-SnapshotConfigValue {
+    param([string]$Name)
+    if (-not (Get-Command -Name Get-MaintenanceConfig -ErrorAction SilentlyContinue)) { return $null }
+    $config = $null
+    try { $config = Get-MaintenanceConfig } catch { return $null }
+    if ($null -eq $config) { return $null }
+    $property = $config.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    $property.Value
+}
+
+function Get-SnapshotMaxEntries {
+    $fallback = $script:SnapshotMaxEntriesDefault
+    $value = Get-SnapshotConfigValue -Name 'snapshot_max_entries'
+    if (-not ($value -is [int] -or $value -is [long])) { return $fallback }
+    if ($value -lt $script:SnapshotMaxEntriesFloor -or $value -gt $script:SnapshotMaxEntriesCeiling) { return $fallback }
+    [int]$value
+}
+
+function Get-SnapshotBudgetSeconds {
+    $fallback = $script:SnapshotBudgetDefault
+    $value = Get-SnapshotConfigValue -Name 'snapshot_budget_seconds'
+    if (-not ($value -is [int] -or $value -is [long] -or $value -is [double] -or $value -is [decimal])) { return $fallback }
+    $number = [double]$value
+    if ([double]::IsNaN($number) -or $number -lt $script:SnapshotBudgetFloor -or $number -gt $script:SnapshotBudgetCeiling) { return $fallback }
+    $number
+}
+
+function ConvertTo-ConfirmerText {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    ([regex]::Replace($Text, '[\p{Cc}\p{Cf}]', '')).Trim()
+}
+
+function Get-ConfirmerProblem {
+    param([string]$Text)
+    $clean = ConvertTo-ConfirmerText -Text $Text
+    if ($clean.Length -eq 0) { return 'irrecoverable-not-confirmed' }
+    if ($clean.Length -gt $script:ConfirmerMaxLength) { return 'irrecoverable-confirmer-invalid' }
+    if (([regex]::Replace($clean, '\s', '')).Length -lt $script:ConfirmerMinVisible) { return 'irrecoverable-confirmer-invalid' }
+    return $null
+}
+
 function Get-PathSnapshot {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Path, [string[]]$ExtraDeny = @())
     $snapshot = [pscustomobject]@{
-        State          = 'unknown'
-        Kind           = $null
-        Bytes          = $null
-        MtimeUtc       = $null
-        Complete       = $false
-        LinksInside    = 0
-        SecretShaped   = 0
-        ProtectedCount = 0
-        Unverifiable   = 0
+        State              = 'unknown'
+        Kind               = $null
+        Bytes              = $null
+        MtimeUtc           = $null
+        Complete           = $false
+        LinksInside        = 0
+        SecretShaped       = 0
+        ProtectedCount     = 0
+        ProtectedHardCount = 0
+        DevTreeCount       = 0
+        SecretSetSha256    = $null
+        DevTreeSetSha256   = $null
+        SecretPaths        = @()
+        DevTreePaths       = @()
+        LinkPaths          = @()
+        Unverifiable       = 0
     }
     $state = Get-PathState -Path $Path
     if ($state -ne 'present') {
@@ -454,7 +567,7 @@ function Get-PathSnapshot {
             return $snapshot
         }
         $root = New-Object System.IO.DirectoryInfo $probePath
-        $tree = Get-TreeProfile -Path $Path -ExtraDeny $ExtraDeny
+        $tree = Get-TreeProfile -Path $Path -ExtraDeny $ExtraDeny -MaxEntries (Get-SnapshotMaxEntries) -BudgetSeconds (Get-SnapshotBudgetSeconds)
         $snapshot.Kind = 'directory'
         if ($tree.Reason -or $tree.Truncated) {
             $snapshot.State = 'unknown'
@@ -467,6 +580,13 @@ function Get-PathSnapshot {
         $snapshot.LinksInside = [int]$tree.LinksInside
         $snapshot.SecretShaped = [int]$tree.SecretShaped
         $snapshot.ProtectedCount = [int]$tree.ProtectedCount
+        $snapshot.ProtectedHardCount = [int]$tree.ProtectedHardCount
+        $snapshot.DevTreeCount = [int]$tree.DevTreeCount
+        $snapshot.SecretSetSha256 = $tree.SecretSetSha256
+        $snapshot.DevTreeSetSha256 = $tree.DevTreeSetSha256
+        $snapshot.SecretPaths = @($tree.SecretPaths)
+        $snapshot.DevTreePaths = @($tree.DevTreePaths)
+        $snapshot.LinkPaths = @($tree.LinkPaths)
         $snapshot.Unverifiable = [int]$tree.Unverifiable
         $snapshot.Complete = ($snapshot.Unverifiable -eq 0)
         $snapshot.State = 'present'
@@ -479,6 +599,34 @@ function Get-PathSnapshot {
     catch {
         $snapshot.State = 'unknown'
         return $snapshot
+    }
+}
+
+function Get-OwnerAcceptanceEvidence {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path, [string[]]$ExtraDeny = @())
+    $tree = Get-TreeProfile -Path $Path -ExtraDeny $ExtraDeny -MaxEntries (Get-SnapshotMaxEntries) -BudgetSeconds (Get-SnapshotBudgetSeconds)
+    $complete = -not $tree.Reason -and -not $tree.Truncated -and [int]$tree.Unverifiable -eq 0
+    $tokens = New-Object 'System.Collections.Generic.List[string]'
+    if ($complete -and $null -ne $tree.SecretSetSha256) { $tokens.Add('secrets-accepted:' + $tree.SecretSetSha256) }
+    if ($complete -and $null -ne $tree.DevTreeSetSha256) { $tokens.Add('devtree-accepted:' + $tree.DevTreeSetSha256) }
+    [pscustomobject]@{
+        Root               = $tree.Root
+        Complete           = $complete
+        Reason             = [string]$tree.Reason
+        Truncated          = [bool]$tree.Truncated
+        Unverifiable       = [int]$tree.Unverifiable
+        SecretShaped       = [int]$tree.SecretShaped
+        SecretPaths        = @($tree.SecretPaths)
+        SecretSetSha256    = $tree.SecretSetSha256
+        DevTreeCount       = [int]$tree.DevTreeCount
+        DevTreePaths       = @($tree.DevTreePaths)
+        DevTreeSetSha256   = $tree.DevTreeSetSha256
+        LinksInside        = [int]$tree.LinksInside
+        ProtectedHardCount = [int]$tree.ProtectedHardCount
+        ProtectedCount     = [int]$tree.ProtectedCount
+        Acceptable         = ($complete -and [int]$tree.ProtectedHardCount -eq 0)
+        Tokens             = $tokens.ToArray()
     }
 }
 
@@ -880,8 +1028,8 @@ function Test-CleanupPlan {
 }
 
 function New-PlanVerdict {
-    param([bool]$Ok, [string]$Reason, [string]$ItemId)
-    [pscustomobject]@{ Ok = $Ok; Reason = $Reason; ItemId = $ItemId }
+    param([bool]$Ok, [string]$Reason, [string]$ItemId, $Snapshot = $null)
+    [pscustomobject]@{ Ok = $Ok; Reason = $Reason; ItemId = $ItemId; Snapshot = $Snapshot }
 }
 
 function Get-PlanGateRefusal {
@@ -916,7 +1064,8 @@ function Test-PlanItemExecutable {
         [switch]$RequireFrozenList,
         [string]$ExpectedPlanSha256,
         [switch]$Stage5,
-        [int]$MaxPlanItems = $script:MaxPlanItems
+        [int]$MaxPlanItems = $script:MaxPlanItems,
+        [string]$IrrecoverableConfirmedBy
     )
     $validated = Get-ValidatedPlan -Plan $Plan -MaxPlanItems $MaxPlanItems
     if (-not $validated.Check.Valid) { return New-PlanVerdict -Ok $false -Reason $validated.Check.Reason -ItemId $ItemId }
@@ -953,10 +1102,11 @@ function Test-PlanItemExecutable {
     if ([string](Get-PlanField -Source $item -Name 'evidence_state') -cne 'ok') {
         return New-PlanVerdict -Ok $false -Reason 'evidence-unknown' -ItemId $ItemId
     }
-    if ([string](Get-PlanField -Source $item -Name 'recovery') -eq 'irrecoverable') {
-        return New-PlanVerdict -Ok $false -Reason 'irrecoverable-not-supported' -ItemId $ItemId
-    }
     $action = [string](Get-PlanField -Source $item -Name 'action')
+    if ([string](Get-PlanField -Source $item -Name 'recovery') -eq 'irrecoverable') {
+        $irrecoverable = Get-IrrecoverableRefusal -Action $action -Rule ([string](Get-PlanField -Source $item -Name 'rule')) -ConfirmedBy $IrrecoverableConfirmedBy
+        if ($null -ne $irrecoverable) { return New-PlanVerdict -Ok $false -Reason $irrecoverable -ItemId $ItemId }
+    }
     if ($action -notin $script:PlanPathActions) {
         $resolvedIdentity = Resolve-ApprovedIdentity -Action $action -Identity (Get-PlanField -Source $item -Name 'approved_identity')
         if ($null -ne $resolvedIdentity.Problem) { return New-PlanVerdict -Ok $false -Reason $resolvedIdentity.Problem -ItemId $ItemId }
@@ -1002,7 +1152,7 @@ function Test-PlanItemExecutable {
     if ($action -eq 'empty-dir-delete' -and (Get-DirectoryEmptyState -Path $verdict.Path) -ne 'empty') {
         return New-PlanVerdict -Ok $false -Reason 'dir-not-empty' -ItemId $ItemId
     }
-    New-PlanVerdict -Ok $true -Reason $null -ItemId $ItemId
+    New-PlanVerdict -Ok $true -Reason $null -ItemId $ItemId -Snapshot $snapshot
 }
 
 function Assert-PlanItemUnchanged {
@@ -1017,7 +1167,8 @@ function Assert-PlanItemUnchanged {
         [switch]$RequireFrozenList,
         [string]$ExpectedPlanSha256,
         [switch]$Stage5,
-        [int]$MaxPlanItems = $script:MaxPlanItems
+        [int]$MaxPlanItems = $script:MaxPlanItems,
+        [string]$IrrecoverableConfirmedBy
     )
     $forward = @{
         Plan              = $Plan
@@ -1031,6 +1182,7 @@ function Assert-PlanItemUnchanged {
     if ($PSBoundParameters.ContainsKey('ExpectedPlanSha256')) { $forward.ExpectedPlanSha256 = $ExpectedPlanSha256 }
     if ($PSBoundParameters.ContainsKey('SyncRoots')) { $forward.SyncRoots = $SyncRoots }
     if ($PSBoundParameters.ContainsKey('CurrentFrozenListSha256')) { $forward.CurrentFrozenListSha256 = $CurrentFrozenListSha256 }
+    if ($PSBoundParameters.ContainsKey('IrrecoverableConfirmedBy')) { $forward.IrrecoverableConfirmedBy = $IrrecoverableConfirmedBy }
     $verdict = Test-PlanItemExecutable @forward
     if (-not $verdict.Ok) {
         throw (New-Object System.InvalidOperationException("plan item refused: $($verdict.Reason): $ItemId"))

@@ -35,8 +35,13 @@ scopes have their own files, `references/docker.md` and
   recovery class and the owner's `decision`, plus the hashes of the code, the
   config and the catalog. The helper refuses when the plan, a hash or an item
   changed, when any item of the plan is still `pending`, when the item is not
-  `approved` or its `evidence_state` is not `ok`, and the `irrecoverable` class
-  never executes in this version. At the final stage add `-Stage5` and
+  `approved` or its `evidence_state` is not `ok`, and when a tree holds
+  secret-shaped or protected descendants unless the owner accepted that exact set
+  (`secrets-accepted:<hash>`, `devtree-accepted:<hash>` from
+  `Get-OwnerAcceptanceEvidence`). The `irrecoverable` class runs only as `delete`
+  or `empty-dir-delete` with the `irrecoverable-accepted` token and
+  `-IrrecoverableConfirmedBy`, the owner's confirmation asked right before it
+  (`SETUP.md`, section 11). At the final stage add `-Stage5` and
   `-ExpectedPlanSha256 <plan_sha256>`, plus `-RequireFrozenList` and the current
   `-CurrentFrozenListSha256` when the plan carries a frozen list (`SETUP.md`,
   section 12, is the end-to-end guide). Without a plan item or `-Exempt` it
