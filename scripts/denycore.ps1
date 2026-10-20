@@ -6,6 +6,7 @@ $script:DenyCoreTtlSeconds = 300
 $script:DenyClock = { [datetime]::UtcNow }
 $script:DescendantMatcherProvider = $null
 $script:SoftDescendantMatcherProvider = $null
+$script:GitDescendantMatcherProvider = $null
 $script:AcceptanceSetCeiling = 1000000
 $script:Backslash = [char[]]@('\')
 $script:ProbeSyntaxPattern = '[\x00-\x1f*?"<>|]'
@@ -262,7 +263,7 @@ public static class FsSafe {
     }
   }
 
-  static bool Scan(string path, string plain, string rel, bool secret, FsDeleteGuard guard, FsDeleteOutcome outcome) {
+  static bool Scan(string path, string plain, string rel, int state, FsDeleteGuard guard, FsDeleteOutcome outcome) {
     FileSystemInfo[] children = new DirectoryInfo(path).GetFileSystemInfos();
     string prefix = plain.TrimEnd('\\') + "\\";
     string probePrefix = path.TrimEnd('\\') + "\\";
@@ -271,20 +272,20 @@ public static class FsSafe {
       FileAttributes attributes = child.Attributes;
       bool isLink = (attributes & FileAttributes.ReparsePoint) != 0;
       bool isDirectory = (attributes & FileAttributes.Directory) != 0;
-      bool childSecret;
-      if (!guard.Allows(childRel, prefix + child.Name, secret, isLink, out childSecret)) { return Abort(outcome, "tree-changed"); }
+      int childState;
+      if (!guard.Allows(childRel, prefix + child.Name, probePrefix + child.Name, state, isLink, isDirectory, out childState)) { return Abort(outcome, "tree-changed"); }
       if (isDirectory && !isLink) {
-        if (!Scan(probePrefix + child.Name, prefix + child.Name, childRel, childSecret, guard, outcome)) { return false; }
+        if (!Scan(probePrefix + child.Name, prefix + child.Name, childRel, childState, guard, outcome)) { return false; }
       }
     }
     return true;
   }
 
   static bool WalkDirectory(string path, string expected, FsDeleteOutcome outcome, bool emptyOnly) {
-    return WalkDirectory(path, expected, outcome, emptyOnly, null, "", false);
+    return WalkDirectory(path, expected, outcome, emptyOnly, null, "", 0);
   }
 
-  static bool WalkDirectory(string path, string expected, FsDeleteOutcome outcome, bool emptyOnly, FsDeleteGuard guard, string rel, bool secret) {
+  static bool WalkDirectory(string path, string expected, FsDeleteOutcome outcome, bool emptyOnly, FsDeleteGuard guard, string rel, int state) {
     using (SafeFileHandle handle = Open(path, DELETE_ACCESS | READ_ATTRIBUTES, ShareDeleteForTests ? SHARE_ALL : SHARE_READ_WRITE)) {
       if (handle.IsInvalid) { return Abort(outcome, "win32:" + Marshal.GetLastWin32Error()); }
       string final = FinalPath(handle);
@@ -303,12 +304,12 @@ public static class FsSafe {
         FileAttributes attributes = child.Attributes;
         bool isLink = (attributes & FileAttributes.ReparsePoint) != 0;
         bool isDirectory = (attributes & FileAttributes.Directory) != 0;
-        bool childSecret = false;
-        if (guard != null && !guard.Allows(childRel, childExpected, secret, isLink, out childSecret)) { return Abort(outcome, "tree-changed"); }
+        int childState = 0;
+        if (guard != null && !guard.Allows(childRel, childExpected, childPath, state, isLink, isDirectory, out childState)) { return Abort(outcome, "tree-changed"); }
         if (isDirectory && !isLink) {
           Action<string> hook = OnDescend;
           if (hook != null) { hook(childPath); }
-          if (!WalkDirectory(childPath, childExpected, outcome, false, guard, childRel, childSecret)) { return false; }
+          if (!WalkDirectory(childPath, childExpected, outcome, false, guard, childRel, childState)) { return false; }
         }
         else if (!DeleteLeaf(childPath, childExpected, outcome)) { return false; }
       }
@@ -345,8 +346,9 @@ public static class FsSafe {
         outcome.Deleted = DeleteLeaf(probePath, expected, outcome);
       }
       else {
-        if (guard != null && !Scan(probePath, expected, "", false, guard, outcome)) { outcome.Deleted = false; return outcome; }
-        outcome.Deleted = WalkDirectory(probePath, expected, outcome, emptyOnly, guard, "", false);
+        int rootState = (guard != null && guard.RepositoryLayout(probePath)) ? 2 : 0;
+        if (guard != null && !Scan(probePath, expected, "", rootState, guard, outcome)) { outcome.Deleted = false; return outcome; }
+        outcome.Deleted = WalkDirectory(probePath, expected, outcome, emptyOnly, guard, "", rootState);
       }
     }
     catch (Exception ex) {
@@ -365,6 +367,10 @@ public sealed class FsDeleteGuard {
   readonly System.Collections.Generic.HashSet<string> secrets = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
   readonly System.Collections.Generic.HashSet<string> devTree = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
   readonly System.Collections.Generic.HashSet<string> links = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+  readonly System.Collections.Generic.List<System.Text.RegularExpressions.Regex> git = new System.Collections.Generic.List<System.Text.RegularExpressions.Regex>();
+  readonly System.Collections.Generic.HashSet<string> gitDirs = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+  public void AddGit(System.Text.RegularExpressions.Regex value) { git.Add(value); }
+  public void AllowGitDir(string rel) { gitDirs.Add(rel); }
 
   public void AddRootSegment(string value) { rootSegments.Add(value); }
   public void AddSecretPattern(string[] parts) {
@@ -396,12 +402,32 @@ public sealed class FsDeleteGuard {
     return false;
   }
 
-  public bool Allows(string rel, string plain, bool parentSecret, bool isLink, out bool secret) {
-    secret = parentSecret || SecretShaped(rel);
+  public bool RepositoryLayout(string probe) {
+    if (git.Count == 0) { return false; }
+    try {
+      string bas = probe.TrimEnd('\\') + "\\";
+      return File.Exists(bas + "HEAD") && Directory.Exists(bas + "objects") && Directory.Exists(bas + "refs");
+    }
+    catch (Exception) { return false; }
+  }
+
+  public bool Allows(string rel, string plain, string probe, int parentState, bool isLink, bool isDirectory, out int state) {
+    bool secret = (parentState & 1) != 0 || SecretShaped(rel);
+    bool underGit = (parentState & 2) != 0;
+    int cut = rel.LastIndexOf('\\');
+    string name = cut < 0 ? rel : rel.Substring(cut + 1);
+    bool gitName = !isLink && git.Count > 0 && string.Equals(name, ".git", StringComparison.OrdinalIgnoreCase);
+    bool repoDir = isDirectory && !isLink && RepositoryLayout(probe);
+    state = (secret ? 1 : 0) | ((underGit || gitName || repoDir) ? 2 : 0);
     foreach (System.Text.RegularExpressions.Regex regex in hard) { if (regex.IsMatch(plain)) { return false; } }
     if (isLink && !links.Contains(rel)) { return false; }
+    if (gitName || repoDir) { return gitDirs.Contains(rel); }
     if (secret) { return secrets.Contains(rel); }
     if (isLink) { return true; }
+    if (underGit) { return gitDirs.Contains(rel); }
+    foreach (System.Text.RegularExpressions.Regex regex in git) {
+      if (regex.IsMatch(plain)) { return gitDirs.Contains(rel); }
+    }
     foreach (System.Text.RegularExpressions.Regex regex in soft) {
       if (regex.IsMatch(plain)) { return devTree.Contains(rel); }
     }
@@ -539,6 +565,24 @@ function Get-DescendantMatchers {
 function Get-SoftDescendantMatchers {
     if ($null -eq $script:SoftDescendantMatcherProvider) { return @() }
     $found = & $script:SoftDescendantMatcherProvider
+    if ($null -eq $found) { return @() }
+    @($found)
+}
+
+function Test-RepositoryLayout {
+    param([string]$Path)
+    $probe = ConvertTo-ProbePath -Path $Path
+    if ($null -eq $probe) { return $false }
+    $base = $probe.TrimEnd('\') + '\'
+    try {
+        return ([System.IO.File]::Exists($base + 'HEAD') -and [System.IO.Directory]::Exists($base + 'objects') -and [System.IO.Directory]::Exists($base + 'refs'))
+    }
+    catch { return $false }
+}
+
+function Get-GitDescendantMatchers {
+    if ($null -eq $script:GitDescendantMatcherProvider) { return @() }
+    $found = & $script:GitDescendantMatcherProvider
     if ($null -eq $found) { return @() }
     @($found)
 }
@@ -896,6 +940,7 @@ function Get-TreeProfile {
         [ValidateRange(1, 2147483647)][int]$MaxEntries = 200000,
         [object[]]$Matchers,
         [object[]]$SoftMatchers,
+        [object[]]$GitMatchers,
         [ValidateRange(0, 86400)][double]$BudgetSeconds = 0
     )
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -914,6 +959,8 @@ function Get-TreeProfile {
         ProtectedCount     = 0
         ProtectedHardCount = 0
         DevTreeCount       = 0
+        GitDirCount        = 0
+        RootIsRepository   = $false
         Unverifiable       = 0
         Truncated          = $false
     }
@@ -921,44 +968,53 @@ function Get-TreeProfile {
     $secretList = New-Object 'System.Collections.Generic.List[string]'
     $softList = New-Object 'System.Collections.Generic.List[string]'
     $linkList = New-Object 'System.Collections.Generic.List[string]'
+    $gitList = New-Object 'System.Collections.Generic.List[string]'
     $descendantMatchers = @()
     $softCandidates = @()
+    $gitCandidates = @()
     try {
         if ($PSBoundParameters.ContainsKey('Matchers')) { $descendantMatchers = @($Matchers) }
         else { $descendantMatchers = @(Get-DescendantMatchers) }
         if ($PSBoundParameters.ContainsKey('SoftMatchers')) { $softCandidates = @($SoftMatchers) }
         elseif (-not $PSBoundParameters.ContainsKey('Matchers')) { $softCandidates = @(Get-SoftDescendantMatchers) }
+        if ($PSBoundParameters.ContainsKey('GitMatchers')) { $gitCandidates = @($GitMatchers) }
+        elseif (-not $PSBoundParameters.ContainsKey('Matchers')) { $gitCandidates = @(Get-GitDescendantMatchers) }
     }
     catch {
         $result.Reason = 'matchers-unavailable'
         $result.Unverifiable = 1
-        return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList)
+        return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList -GitList $gitList)
     }
     $softSet = New-Object 'System.Collections.Generic.List[object]'
     foreach ($candidate in $softCandidates) { if ($null -ne $candidate) { $softSet.Add($candidate) } }
+    $gitSet = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($candidate in $gitCandidates) { if ($null -ne $candidate) { $gitSet.Add($candidate) } }
+    $classified = New-Object 'System.Collections.Generic.List[object]'
+    $classified.AddRange($softSet)
+    $classified.AddRange($gitSet)
     $hardMatchers = New-Object 'System.Collections.Generic.List[object]'
     foreach ($matcher in $descendantMatchers) {
         if ($null -eq $matcher) { continue }
         $isSoft = $false
-        foreach ($soft in $softSet) {
+        foreach ($soft in $classified) {
             if ([object]::ReferenceEquals($matcher, $soft)) { $isSoft = $true; break }
         }
         if (-not $isSoft) { $hardMatchers.Add($matcher) }
     }
     try {
         $core = Get-DenyCore
-        if (-not $core.Valid) { $result.Reason = $core.Reason; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList) }
+        if (-not $core.Valid) { $result.Reason = $core.Reason; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList -GitList $gitList) }
         $normalized = ConvertTo-DenyPath -Path $Path
-        if (-not $normalized.Ok) { $result.Reason = $normalized.Reason; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList) }
+        if (-not $normalized.Ok) { $result.Reason = $normalized.Reason; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList -GitList $gitList) }
         if ($normalized.Base.StartsWith('\\') -and -not (Test-UncAllowed -Path $normalized.Path -Core $core)) {
             $result.Reason = 'unc-not-allowed'
             $result.Unverifiable = 1
-            return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList)
+            return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList -GitList $gitList)
         }
         $root = Resolve-DenyLongPath -Path $normalized.Path
         $result.Root = $root
         $context = New-DenyContext -Core $core -ExtraDeny $ExtraDeny
-        if ($null -eq $context) { $result.Reason = 'extra-deny-invalid'; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList) }
+        if ($null -eq $context) { $result.Reason = 'extra-deny-invalid'; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList -GitList $gitList) }
         $related = New-Object 'System.Collections.Generic.List[object]'
         foreach ($entry in @($context.Ordered)) {
             if ((Test-PathBoundaryPrefix -Path $entry.Path -Prefix $root) -or (Test-PathBoundaryPrefix -Path $root -Prefix $entry.Path)) {
@@ -968,26 +1024,28 @@ function Get-TreeProfile {
         $scoped = [pscustomobject]@{ Core = $core; Ordered = $related.ToArray() }
 
         $state = Get-PathState -Path $root
-        if ($state -ne 'present') { $result.Reason = $state; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList) }
+        if ($state -ne 'present') { $result.Reason = $state; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList -GitList $gitList) }
         $rootLink = [DenyNative]::LinkProbe($root)
         if ($rootLink -eq 1) {
             $result.Reason = 'root-is-link'
             $result.LinksInside = 1
             $result.Unverifiable = 1
-            return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList)
+            return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList -GitList $gitList)
         }
-        if ($rootLink -ne 0) { $result.Reason = 'unverifiable'; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList) }
+        if ($rootLink -ne 0) { $result.Reason = 'unverifiable'; $result.Unverifiable = 1; return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList -GitList $gitList) }
         $rootAttributes = & $script:PathAttributeProvider (ConvertTo-ProbePath -Path $root)
         if (-not ($rootAttributes -band [System.IO.FileAttributes]::Directory)) {
             $result.Reason = 'not-a-directory'
             $result.Unverifiable = 1
-            return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList)
+            return (Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList -GitList $gitList)
         }
 
         $rootSegments = [string[]]@($normalized.Segments)
         $seed = Test-SecretShape -Segments $rootSegments -SecretParts $core.SecretParts
         $stack = New-Object 'System.Collections.Generic.Stack[object]'
-        $stack.Push([pscustomobject]@{ Dir = $root; Rel = ''; Segments = $rootSegments; Secret = $seed })
+        $rootGit = $gitSet.Count -gt 0 -and (Test-RepositoryLayout -Path $root)
+        if ($rootGit) { $result.RootIsRepository = $true }
+        $stack.Push([pscustomobject]@{ Dir = $root; Rel = ''; Segments = $rootSegments; Secret = $seed; Git = $rootGit })
         $newest = $null
         $oldest = $null
         $bytes = [long]0
@@ -1062,12 +1120,23 @@ function Get-TreeProfile {
                         }
                     }
                 }
+                $gitName = $gitSet.Count -gt 0 -and -not $isLink -and $name.Equals('.git', [System.StringComparison]::OrdinalIgnoreCase)
+                $repoDir = $gitSet.Count -gt 0 -and $isDirectory -and -not $isLink -and (Test-RepositoryLayout -Path $childPath)
+                $underGit = [bool]$item.Git
+                if ($gitName -and -not $item.Rel) { $result.RootIsRepository = $true }
                 if ($null -eq $category) {
-                    if ($secret) { $category = 'secret' }
+                    if ($gitName -or $repoDir) { $category = 'git' }
+                    elseif ($secret) { $category = 'secret' }
                     elseif ($isLink) { $category = 'link' }
+                    elseif ($underGit) { $category = 'git' }
                     else {
-                        foreach ($matcher in $softSet) {
-                            if ($matcher.IsMatch($childNormalized.Path)) { $category = 'soft'; break }
+                        foreach ($matcher in $gitSet) {
+                            if ($matcher.IsMatch($childNormalized.Path)) { $category = 'git'; break }
+                        }
+                        if ($null -eq $category) {
+                            foreach ($matcher in $softSet) {
+                                if ($matcher.IsMatch($childNormalized.Path)) { $category = 'soft'; break }
+                            }
                         }
                     }
                 }
@@ -1076,15 +1145,16 @@ function Get-TreeProfile {
                     if ($protectedList.Count -lt 200) { $protectedList.Add($relative) }
                     if ($category -eq 'secret') { $secretList.Add($relative) }
                     elseif ($category -eq 'soft') { $softList.Add($relative); $result.DevTreeCount++ }
+                    elseif ($category -eq 'git') { $gitList.Add($relative); $result.GitDirCount++ }
                     elseif ($category -eq 'hard') { $result.ProtectedHardCount++ }
-                    if ($secretList.Count -gt $script:AcceptanceSetCeiling -or $softList.Count -gt $script:AcceptanceSetCeiling -or $linkList.Count -gt $script:AcceptanceSetCeiling) {
+                    if ($secretList.Count -gt $script:AcceptanceSetCeiling -or $softList.Count -gt $script:AcceptanceSetCeiling -or $linkList.Count -gt $script:AcceptanceSetCeiling -or $gitList.Count -gt $script:AcceptanceSetCeiling) {
                         $result.Truncated = $true
                         $result.Unverifiable++
                         break
                     }
                 }
                 if ($isDirectory -and -not $isLink) {
-                    $stack.Push([pscustomobject]@{ Dir = $childPath; Rel = $relative; Segments = $segments; Secret = $secret })
+                    $stack.Push([pscustomobject]@{ Dir = $childPath; Rel = $relative; Segments = $segments; Secret = $secret; Git = ($underGit -or $repoDir -or $gitName) })
                 }
             }
         }
@@ -1097,23 +1167,27 @@ function Get-TreeProfile {
         $result.Unverifiable++
     }
     $result.Protected = $protectedList.ToArray()
-    Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList
+    Complete-TreeProfile -Fields $result -SecretList $secretList -SoftList $softList -LinkList $linkList -GitList $gitList
 }
 
 function Complete-TreeProfile {
-    param([System.Collections.IDictionary]$Fields, $SecretList, $SoftList, $LinkList)
+    param([System.Collections.IDictionary]$Fields, $SecretList, $SoftList, $LinkList, $GitList)
     $Fields['SecretPaths'] = $SecretList.ToArray()
     $Fields['DevTreePaths'] = $SoftList.ToArray()
     $Fields['LinkPaths'] = $LinkList.ToArray()
+    $Fields['GitDirPaths'] = $GitList.ToArray()
     $Fields['SecretSetSha256'] = $null
     $Fields['DevTreeSetSha256'] = $null
+    $Fields['GitDirSetSha256'] = $null
     try {
         $Fields['SecretSetSha256'] = Get-PathSetSha256 -Paths $Fields['SecretPaths']
         $Fields['DevTreeSetSha256'] = Get-PathSetSha256 -Paths $Fields['DevTreePaths']
+        $Fields['GitDirSetSha256'] = Get-PathSetSha256 -Paths $Fields['GitDirPaths']
     }
     catch {
         $Fields['SecretSetSha256'] = $null
         $Fields['DevTreeSetSha256'] = $null
+        $Fields['GitDirSetSha256'] = $null
         if (-not $Fields['Reason']) { $Fields['Reason'] = 'set-hash-failed' }
         $Fields['Unverifiable'] = [int]$Fields['Unverifiable'] + 1
     }

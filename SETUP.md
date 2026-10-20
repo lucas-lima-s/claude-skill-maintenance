@@ -334,6 +334,7 @@ Tokens are separated by spaces, commas or semicolons and are case-sensitive.
 | `artifact-of:<catalog id>` | Names the catalog entry whose regenerable artifact the path is (owner check). |
 | `secrets-accepted:<64 lowercase hex>` | Lifts `secret-named-descendants` only when the hash equals the live `SecretSetSha256` of the tree; any other value, a malformed or second differing hash, or a tree without secret-shaped names is refused as `secrets-set-changed`. |
 | `devtree-accepted:<64 lowercase hex>` | Lifts `protected-descendants` for descendants protected only by the baseline dev-environment patterns (`node_modules`, `.venv`, `site-packages`, `*.dist-info`) when the hash equals the live `DevTreeSetSha256`; otherwise `devtree-set-changed`. Any other protected descendant still refuses the item. |
+| `gitdirs-accepted:<64 lowercase hex>` | Lifts `protected-descendants` for nested `.git` entries (a directory or a pointer file) and the descendants protected only by living under one, when the hash equals the live `GitDirSetSha256`; otherwise `gitdirs-set-changed`. An item whose root is a repository also needs a meaningful `backup` text (rules below), else `repository-needs-backup`. |
 | `irrecoverable-accepted` | Lets an `irrecoverable` `delete` or `empty-dir-delete` item run when the caller also passes `-IrrecoverableConfirmedBy`. |
 | `secrets-accepted` (bare, legacy) | Ignored: it lifts nothing. |
 
@@ -341,17 +342,42 @@ Tokens are separated by spaces, commas or semicolons and are case-sensitive.
 
 Some trees are refused by the guards even after the owner decided to delete
 them: a project folder with a `.env` inside, a checkout whose `node_modules` or
-`.venv` is protected by the baseline, an item whose recovery class is
-`irrecoverable`. The owner may accept such an item explicitly, one item at a
-time, and the acceptance is bound to the exact tree it was given for.
+`.venv` is protected by the baseline, a cache or worktree folder holding nested
+`.git` entries, an item whose recovery class is `irrecoverable`. The owner may
+accept such an item explicitly, one item at a time, and the acceptance is bound
+to the exact tree it was given for.
 
 - `Get-OwnerAcceptanceEvidence -Path <folder> [-ExtraDeny]` walks the tree
-  (names only, never contents) and returns `SecretPaths` and
-  `DevTreePaths` (relative paths), `SecretSetSha256`, `DevTreeSetSha256`,
-  `ProtectedHardCount`, `LinksInside`, `Acceptable` and the `Tokens` to copy into
-  the item's `rule`. Show the owner the two lists in the session before they
-  accept; never copy `SecretPaths` into the report, the plan or the log (the
-  plan keeps only the hash).
+  (names only, never contents) and returns `SecretPaths`, `DevTreePaths` and
+  `GitDirPaths` (relative paths), `SecretSetSha256`, `DevTreeSetSha256`,
+  `GitDirSetSha256`, `GitDirCount`, `RootIsRepository`, `ProtectedHardCount`,
+  `LinksInside`, `Acceptable` and the `Tokens` to copy into the item's `rule`.
+  Show the owner the lists in the session before they accept; never copy
+  `SecretPaths` into the report, the plan or the log (the plan keeps only the
+  hash). `Acceptable` does not look at `backup`.
+- **Nested repositories.** The git set holds every descendant named `.git`
+  (a directory, or the pointer file of a linked worktree or of a
+  `--separate-git-dir` checkout), every directory with the layout of a git
+  directory (a `HEAD` file plus `objects` and `refs` directories, which covers
+  bare repositories and separate git directories whatever their name), and
+  every descendant protected only by living under one of them. A `.git` that is
+  a junction or symbolic link is counted as a link (it needs `links-unlinked`
+  and is never followed), not in the git set. A `.git` entry under a
+  secret-shaped folder is in the git set, and the secret-shaped names below it
+  are in the secret set, so that tree needs both tokens. A git directory that
+  lacks one of the three markers (a damaged or partial copy) is not recognised
+  and is treated like any other folder.
+- **A repository root needs a backup value.** When the item root holds `.git`
+  at its top level, or has the git directory layout itself (a bare
+  repository), the item must also carry a `backup` text, or it is refused as
+  `repository-needs-backup`. The value must be a string; control and format
+  characters are removed, and the rest must keep at least 3 visible characters
+  and at most 200 characters. These values are refused, ignoring case and
+  trailing `.`, `,`, `;`, `:`, `!` or `?`: `none`, `null`, `n/a`, `-`, `no`,
+  `nil`, `false`, `0`; so is a JSON `false`, a number or a list. The skill
+  records the value but does not create, open or verify the backup: making a
+  bundle, zip or other copy and checking it is the owner's and the
+  coordinator's responsibility before the plan is built.
 - Each hash is the SHA-256 (lowercase hex) of the relative paths (backslash
   separators) sorted ordinally by their upper-case invariant form, ties broken
   ordinally, each written as a 4-byte big-endian byte length followed by its
@@ -369,18 +395,19 @@ time, and the acceptance is bound to the exact tree it was given for.
   each hashed token with the live tree. A secret-shaped file or a
   `node_modules` child added after the plan changes the counters
   (`descendants-changed`) or the set (`secrets-set-changed`,
-  `devtree-set-changed`), and the item is refused. The delete itself scans the
-  tree again and then walks it with the accepted sets: a secret-shaped name, a
-  `.git` or other hard-protected path, a dev-environment path or a link that the
-  last check did not see stops it as `tree-changed` (status `LEFT`).
-- Never accepted this way: a nested `.git`, a deny-core path, a
-  `protected_paths` or `protected_patterns` match (even one that repeats a
-  baseline pattern, and even under a secret-shaped folder such as
-  `credentials-service\.git` or `.ssh\<protected name>`), a name that cannot be
+  `devtree-set-changed`, `gitdirs-set-changed`), and the item is refused. The
+  delete itself scans the tree again and then walks it with the accepted sets: a
+  secret-shaped name, a `.git` entry, a hard-protected path, a dev-environment
+  path or a link that the last check did not see stops it as `tree-changed`
+  (status `LEFT`).
+- Never accepted this way: a deny-core path, a `protected_paths` or
+  `protected_patterns` match (even one that repeats a baseline pattern such as
+  `.git`, and even under a secret-shaped folder such as `.ssh\<protected
+  name>`), a name that cannot be
   represented safely (a trailing dot or space, also inside a secret-shaped
   folder), an unreadable descendant, or a link without `links-unlinked`.
   `ProtectedHardCount` counts them and must be `0`.
-- A tree with more than 1,000,000 secret-shaped, dev-environment or link
+- A tree with more than 1,000,000 secret-shaped, dev-environment, git or link
   entries is truncated and refused as unverifiable, and so is a walk that runs
   past `snapshot_budget_seconds`.
 - `irrecoverable` items: `Invoke-SafeDelete ... -IrrecoverableConfirmedBy '<who

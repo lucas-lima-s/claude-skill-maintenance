@@ -365,22 +365,24 @@ Write-Result $r
     out = run(arena, body, names="gitproj,topgit")
     write_config(
         arena,
-        protected_patterns=[r"[\\/]node_modules($|[\\/])"],
+        protected_patterns=[r"[\\/]node_modules($|[\\/])", r"[\\/]\.git($|[\\/])"],
         protected_paths=[str(configured / "src")],
     )
     patterned = build_project(arena["work"] / "patterned")
+    write(patterned / "lib" / ".git" / "HEAD", b"ref")
     second = run(arena, body, names="configured,patterned")
     out.update({"configured": second["configured"], "patterned": second["patterned"]})
-    assert out["patterned"]["hard"] == 4
+    assert out["patterned"]["hard"] == 4 + 2
     assert out["patterned"]["soft"] == len(DEV_PATHS) - 4
     assert out["patterned"]["build"].startswith("protected-descendants:")
     assert (patterned / ".env").exists()
-    assert out["gitproj"]["hard"] == 2
+    assert (patterned / "lib" / ".git" / "HEAD").exists()
+    assert out["gitproj"]["hard"] == 0
     assert out["gitproj"]["soft"] == len(DEV_PATHS)
-    assert out["gitproj"]["acceptable"] is False
-    assert out["gitproj"]["build"].startswith("protected-descendants:")
-    assert out["topgit"]["hard"] == 2
-    assert out["topgit"]["build"].startswith("protected-descendants:")
+    assert out["gitproj"]["acceptable"] is True
+    assert out["gitproj"]["build"] == "created"
+    assert out["topgit"]["hard"] == 0
+    assert out["topgit"]["build"].startswith("repository-needs-backup:")
     assert out["configured"]["hard"] == 4 + 2
     assert out["configured"]["soft"] == len(DEV_PATHS) - 4
     assert out["configured"]["acceptable"] is False
@@ -703,15 +705,25 @@ def test_hard_protections_under_a_secret_shaped_folder_stay_hard(arena):
     )
     body = """
 $e = Get-OwnerAcceptanceEvidence -Path $data.victim
-$r = [ordered]@{ hard = $e.ProtectedHardCount; acceptable = $e.Acceptable; secret_paths = @($e.SecretPaths); secret_shaped = $e.SecretShaped }
+$r = [ordered]@{ hard = $e.ProtectedHardCount; acceptable = $e.Acceptable; secret_paths = @($e.SecretPaths); secret_shaped = $e.SecretShaped; git_paths = @($e.GitDirPaths) }
 $r.build = Try-Build ($e.Tokens -join ' ') 'p1'
 Write-Result $r
 """
     out = run(arena, body, victim=victim)
-    assert out["hard"] == 9
+    assert out["hard"] == 4
     assert out["acceptable"] is False
+    assert out["git_paths"] == ["credentials-service\\.git"]
     assert sorted(out["secret_paths"]) == sorted(
-        [".aws", ".ssh", "credentials-service", "credentials-service\\README.md"]
+        [
+            ".aws",
+            ".ssh",
+            "credentials-service",
+            "credentials-service\\README.md",
+            "credentials-service\\.git\\HEAD",
+            "credentials-service\\.git\\objects",
+            "credentials-service\\.git\\objects\\ab",
+            "credentials-service\\.git\\objects\\ab\\cdef",
+        ]
     )
     assert out["secret_shaped"] == 13
     assert out["build"].startswith("protected-descendants:")
@@ -892,17 +904,26 @@ def test_soft_classification_fails_closed(arena):
     write(victim / "node_modules" / ".bin" / ".env")
     body = """
 $e = Get-OwnerAcceptanceEvidence -Path $data.victim
-$r = [ordered]@{ hard = $e.ProtectedHardCount; dev = $e.DevTreeCount; secret = @($e.SecretPaths); acceptable = $e.Acceptable }
+$r = [ordered]@{ hard = $e.ProtectedHardCount; dev = $e.DevTreeCount; git = @($e.GitDirPaths); secret = @($e.SecretPaths); acceptable = $e.Acceptable }
+$script:GitDescendantMatcherProvider = { throw 'boom' }
+$t = Get-TreeProfile -Path $data.victim
+$r.git_matcher_failure = [ordered]@{ reason = $t.Reason; unverifiable = $t.Unverifiable }
+$script:GitDescendantMatcherProvider = { @() }
+$t = Get-TreeProfile -Path $data.victim
+$r.git_matcher_missing = [ordered]@{ hard = $t.ProtectedHardCount; git = $t.GitDirCount }
 $script:SoftDescendantMatcherProvider = { throw 'boom' }
 $t = Get-TreeProfile -Path $data.victim
 $r.matcher_failure = [ordered]@{ reason = $t.Reason; unverifiable = $t.Unverifiable }
 Write-Result $r
 """
     out = run(arena, body, victim=victim)
-    assert out["hard"] == 2
+    assert out["hard"] == 0
     assert out["dev"] == 5
+    assert sorted(out["git"]) == ["node_modules\\dep\\.git", "node_modules\\dep\\.git\\HEAD"]
     assert out["secret"] == ["node_modules\\.bin\\.env"]
-    assert out["acceptable"] is False
+    assert out["acceptable"] is True
+    assert out["git_matcher_failure"] == {"reason": "matchers-unavailable", "unverifiable": 1}
+    assert out["git_matcher_missing"] == {"hard": 2, "git": 0}
     assert out["matcher_failure"] == {"reason": "matchers-unavailable", "unverifiable": 1}
 
 
@@ -926,3 +947,308 @@ Write-Result $r
     out = run(arena, body, victim=victim)
     assert out["1000"] == {"complete": False, "reason": "probe-entries-limit"}
     assert out["2000"] == {"complete": True, "reason": None}
+
+
+GIT_PATHS = [
+    "clone1\\.git",
+    "clone1\\.git\\HEAD",
+    "clone1\\.git\\objects",
+    "clone1\\.git\\objects\\x",
+    "wt\\.git",
+]
+
+
+def build_cache(root: Path) -> Path:
+    write(root / "src" / "a.py")
+    write(root / "clone1" / ".git" / "HEAD", b"ref: refs/heads/main")
+    write(root / "clone1" / ".git" / "objects" / "x", b"obj")
+    write(root / "clone1" / "src.py")
+    write(root / "wt" / ".git", b"gitdir: C:/elsewhere/.git/worktrees/wt")
+    write(root / "wt" / "file.txt")
+    return root
+
+
+@needs_windows
+def test_nested_git_entries_need_their_own_bound_token(arena):
+    victim = build_cache(arena["work"] / "cache")
+    body = """
+$e = Get-OwnerAcceptanceEvidence -Path $data.victim
+$gitToken = Get-Token $e 'gitdirs-accepted'
+$r = [ordered]@{
+    git_paths = @($e.GitDirPaths); git_count = $e.GitDirCount; git = $e.GitDirSetSha256; hard = $e.ProtectedHardCount
+    acceptable = $e.Acceptable; root_repo = $e.RootIsRepository; tokens = @($e.Tokens)
+}
+$r.none = Try-Build $null 'p0'
+$r.wrong = Try-Build ('gitdirs-accepted:' + ('0' * 64)) 'p1'
+$r.other_token = Try-Build ('devtree-accepted:' + $e.GitDirSetSha256) 'p2'
+$r.good = Try-Build $gitToken 'good'
+$log = New-ExecutionLog -Root $data.logroot -RunId 'run1' -SyncRoots @()
+$r.delete = Get-Outcome (Invoke-SafeDelete -Path $data.victim -Plan (Join-Path $data.scratch 'good.json') -ItemId 'a' -ExecutionLog $log -Lot 'lot1')
+Write-Result $r
+"""
+    out = run(arena, body, victim=victim)
+    assert sorted(out["git_paths"]) == sorted(GIT_PATHS)
+    assert out["git_count"] == len(GIT_PATHS)
+    assert out["git"] == set_sha(GIT_PATHS)
+    assert out["hard"] == 0
+    assert out["acceptable"] is True
+    assert out["root_repo"] is False
+    assert out["tokens"] == ["gitdirs-accepted:" + set_sha(GIT_PATHS)]
+    assert out["none"].startswith("protected-descendants:")
+    assert out["wrong"].startswith("gitdirs-set-changed:")
+    assert out["other_token"].startswith("devtree-set-changed:")
+    assert out["good"] == "created"
+    assert out["delete"]["status"] == "removed"
+    assert not victim.exists()
+
+
+@needs_windows
+@pytest.mark.parametrize("pointer", [False, True])
+def test_a_repository_root_needs_a_backup_value(arena, pointer):
+    victim = arena["work"] / "repo"
+    if pointer:
+        write(victim / ".git", b"gitdir: C:/elsewhere/.git/worktrees/repo")
+    else:
+        write(victim / ".git" / "HEAD", b"ref: refs/heads/main")
+    write(victim / "a.txt")
+    body = """
+$e = Get-OwnerAcceptanceEvidence -Path $data.victim
+$rule = $e.Tokens -join ' '
+function Build-WithBackup($Backup, $Name) {
+    $item = @{ id = 'a'; path = $data.victim; action = 'delete'; recovery = 'recoverable'; rule = $rule }
+    if ($null -ne $Backup) { $item.backup = $Backup }
+    try { New-TestPlan -Items @($item) -Name $Name | Out-Null; 'created' } catch { $_.Exception.Message }
+}
+$r = [ordered]@{ root_repo = $e.RootIsRepository; acceptable = $e.Acceptable }
+$r.no_backup = Build-WithBackup $null 'p0'
+$r.blank = Build-WithBackup '  ' 'p1'
+$r.none_word = Build-WithBackup 'None' 'p2'
+$r.with_backup = Build-WithBackup 'bundle: <cold-storage>/repo.bundle' 'good'
+$planFile = Join-Path $data.scratch 'good.json'
+$r.verdict = (Test-PlanItemExecutable -Plan $planFile -ItemId 'a' -SyncRoots @()).Ok
+$forged = Join-Path $data.scratch 'forged.json'
+Copy-Item -LiteralPath $planFile -Destination $forged
+Set-PlanItemFields -Path $forged -Id 'a' -Fields @{ backup = $null }
+$r.forged = (Test-PlanItemExecutable -Plan $forged -ItemId 'a' -SyncRoots @()).Reason
+$r.forged_delete = Get-Outcome (Invoke-SafeDelete -Path $data.victim -Plan $forged -ItemId 'a')
+$log = New-ExecutionLog -Root $data.logroot -RunId 'run1' -SyncRoots @()
+$r.delete = Get-Outcome (Invoke-SafeDelete -Path $data.victim -Plan $planFile -ItemId 'a' -ExecutionLog $log -Lot 'lot1')
+Write-Result $r
+"""
+    out = run(arena, body, victim=victim)
+    assert out["root_repo"] is True
+    assert out["acceptable"] is True
+    assert out["no_backup"].startswith("repository-needs-backup:")
+    assert out["blank"].startswith("repository-needs-backup:")
+    assert out["none_word"].startswith("repository-needs-backup:")
+    assert out["with_backup"] == "created"
+    assert out["verdict"] is True
+    assert out["forged"] == "repository-needs-backup"
+    assert out["forged_delete"] == {"status": "REFUSED", "reason": "repository-needs-backup"}
+    assert out["delete"]["status"] == "removed"
+    assert not victim.exists()
+
+
+@needs_windows
+def test_git_entries_changed_after_the_plan_are_refused(arena):
+    victim = build_cache(arena["work"] / "cache")
+    age_tree(victim, 10)
+    build = """
+$e = Get-OwnerAcceptanceEvidence -Path $data.victim
+Write-Result @{ build = (Try-Build ($e.Tokens -join ' ') 'good') }
+"""
+    assert run(arena, build, victim=victim) == {"build": "created"}
+    check = """
+$planFile = Join-Path $data.scratch 'good.json'
+$verdict = Test-PlanItemExecutable -Plan $planFile -ItemId 'a' -SyncRoots @()
+Write-Result ([ordered]@{ verdict = $verdict.Reason })
+"""
+    times = snapshot_times(victim)
+    old = times[str(victim / "clone1" / ".git" / "HEAD")]
+    results = {}
+    obj = victim / "clone1" / ".git" / "objects" / "x"
+    obj.rename(obj.with_name("y"))
+    restore_times(times)
+    os.utime(obj.with_name("y"), ns=(old, old))
+    results["renamed"] = run(arena, check, victim=victim)
+    obj.with_name("y").rename(obj)
+    restore_times(times)
+    results["restored"] = run(arena, check, victim=victim)
+    write(victim / "clone2" / ".git", b"")
+    restore_times(times)
+    os.utime(victim / "clone2" / ".git", ns=(old, old))
+    os.utime(victim / "clone2", ns=(old, old))
+    results["added"] = run(arena, check, victim=victim)
+    assert results["renamed"] == {"verdict": "gitdirs-set-changed"}
+    assert results["restored"] == {"verdict": ""}
+    assert results["added"] == {"verdict": "descendants-changed"}
+    assert (victim / "clone1" / ".git" / "HEAD").exists()
+
+
+@needs_windows
+def test_a_new_git_entry_during_the_delete_stops_it(arena):
+    victim = build_cache(arena["work"] / "cache")
+    (victim / "zz").mkdir()
+    body = """
+$e = Get-OwnerAcceptanceEvidence -Path $data.victim
+$null = Try-Build ($e.Tokens -join ' ') 'good'
+$global:InjectDir = $data.victim
+function Write-ExecutionIntent {
+    param([Parameter(Mandatory)]$Intent)
+    Add-ExecutionLogEntry -Log $Intent.Log -Lot $Intent.Lot -Action $Intent.Action -Path $Intent.Path -Bytes $Intent.Bytes -Backup $Intent.Backup -Status unknown -Reason ([string]$Intent.Reason) -PlanItemId $Intent.PlanItemId -AttemptId $Intent.AttemptId -Phase attempt -PlanSha256 ([string]$Intent.PlanSha256) | Out-Null
+    $Intent.Written = $true
+    [System.IO.File]::WriteAllText((Join-Path $global:InjectDir 'zz\\.git'), 'gitdir: late')
+}
+$log = New-ExecutionLog -Root $data.logroot -RunId 'run1' -SyncRoots @()
+Write-Result (Get-Outcome (Invoke-SafeDelete -Path $data.victim -Plan (Join-Path $data.scratch 'good.json') -ItemId 'a' -ExecutionLog $log -Lot 'lot1'))
+"""
+    out = run(arena, body, victim=victim)
+    assert out == {"status": "LEFT", "reason": "tree-changed"}
+    assert (victim / "clone1" / ".git" / "HEAD").exists()
+    assert (victim / "zz" / ".git").exists()
+
+
+BACKUP_SCRIPT = """
+$e = Get-OwnerAcceptanceEvidence -Path $data.victim
+$rule = $e.Tokens -join ' '
+function B($Backup, $Name) {
+    $item = @{ id = 'a'; path = $data.victim; action = 'delete'; recovery = 'recoverable'; rule = $rule }
+    if ($null -ne $Backup) { $item.backup = $Backup }
+    try { New-TestPlan -Items @($item) -Name $Name | Out-Null; 'created' } catch { $_.Exception.Message }
+}
+$r = [ordered]@{ root_repo = $e.RootIsRepository }
+$r.zwsp = B ([string][char]0x200B) 'n0'
+$r.none_dot = B 'none.' 'n1'
+$r.no = B 'no' 'n2'
+$r.false_bool = B $false 'n3'
+$r.zero = B 0 'n4'
+$r.arr = B @('none', 'none') 'n5'
+$r.nbsp = B ([string][char]0x00A0) 'n6'
+$r.upper = B ' NONE ' 'n7'
+$r.tab_none = B ("`tnone`r`n") 'n8'
+$r.null_text = B 'null' 'n9'
+$r.nil = B 'nil' 'n10'
+$r.false_text = B 'False!' 'n11'
+$r.zero_text = B '0' 'n12'
+$r.na = B 'N/A' 'n13'
+$r.short = B ('a' + [char]0x200B + 'b') 'n14'
+$r.long = B ('x' * 201) 'n15'
+$r.max = B ('x' * 200) 'n16'
+$r.good = B 'bundle <cold-storage>/repo.bundle' 'n17'
+Write-Result $r
+"""
+
+
+@needs_windows
+def test_meaningless_backup_values_are_refused(arena):
+    victim = arena["work"] / "repo"
+    write(victim / ".git" / "HEAD", b"ref")
+    write(victim / "a.txt")
+    out = run(arena, BACKUP_SCRIPT, victim=victim)
+    assert out.pop("root_repo") is True
+    assert out.pop("max") == "created"
+    assert out.pop("good") == "created"
+    for name, value in out.items():
+        assert value.startswith("repository-needs-backup:"), name
+    assert victim.exists()
+
+
+def make_layout(path: Path) -> None:
+    write(path / "HEAD", b"ref: refs/heads/main")
+    (path / "objects" / "pack").mkdir(parents=True)
+    (path / "refs" / "heads").mkdir(parents=True)
+
+
+@needs_windows
+def test_bare_and_separate_git_dir_layouts_are_git_entries(arena):
+    victim = arena["work"] / "barecache"
+    make_layout(victim / "proj.git")
+    make_layout(victim / "meta")
+    write(victim / "wt" / ".git", b"gitdir: ../meta")
+    write(victim / "wt" / "file.txt")
+    bare_root = arena["work"] / "bareroot.git"
+    make_layout(bare_root)
+    body = """
+$r = [ordered]@{}
+foreach ($name in @('barecache', 'bareroot.git')) {
+    $path = Join-Path $data.work $name
+    $e = Get-OwnerAcceptanceEvidence -Path $path
+    $r[$name] = [ordered]@{
+        git = @($e.GitDirPaths); hard = $e.ProtectedHardCount; root_repo = $e.RootIsRepository; tokens = @($e.Tokens)
+        none = Try-Build $null ($name + '-none') $path
+        build = Try-Build ($e.Tokens -join ' ') ($name + '-good') $path
+    }
+}
+$item = @{ id = 'a'; path = (Join-Path $data.work 'bareroot.git'); action = 'delete'; recovery = 'recoverable'; rule = ($r['bareroot.git'].tokens -join ' '); backup = 'zip <cold-storage>/bareroot.zip' }
+$null = New-TestPlan -Items @($item) -Name 'bare-backup'
+$global:InjectDir = $data.victim
+function Write-ExecutionIntent {
+    param([Parameter(Mandatory)]$Intent)
+    Add-ExecutionLogEntry -Log $Intent.Log -Lot $Intent.Lot -Action $Intent.Action -Path $Intent.Path -Bytes $Intent.Bytes -Backup $Intent.Backup -Status unknown -Reason ([string]$Intent.Reason) -PlanItemId $Intent.PlanItemId -AttemptId $Intent.AttemptId -Phase attempt -PlanSha256 ([string]$Intent.PlanSha256) | Out-Null
+    $Intent.Written = $true
+    foreach ($part in 'late\\HEAD', 'late\\objects\\x', 'late\\refs\\y') {
+        $target = Join-Path $global:InjectDir $part
+        [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target))
+        [System.IO.File]::WriteAllText($target, 'x')
+    }
+}
+$log = New-ExecutionLog -Root $data.logroot -RunId 'run1' -SyncRoots @()
+$r.late_repo = Get-Outcome (Invoke-SafeDelete -Path $data.victim -Plan (Join-Path $data.scratch 'barecache-good.json') -ItemId 'a' -ExecutionLog $log -Lot 'lot1')
+Write-Result $r
+"""
+    out = run(arena, body, victim=victim)
+    cache = out["barecache"]
+    assert sorted(cache["git"]) == sorted(
+        [
+            "proj.git",
+            "proj.git\\HEAD",
+            "proj.git\\objects",
+            "proj.git\\objects\\pack",
+            "proj.git\\refs",
+            "proj.git\\refs\\heads",
+            "meta",
+            "meta\\HEAD",
+            "meta\\objects",
+            "meta\\objects\\pack",
+            "meta\\refs",
+            "meta\\refs\\heads",
+            "wt\\.git",
+        ]
+    )
+    assert cache["hard"] == 0
+    assert cache["root_repo"] is False
+    assert cache["none"].startswith("protected-descendants:")
+    assert cache["build"] == "created"
+    bare = out["bareroot.git"]
+    assert bare["root_repo"] is True
+    assert sorted(bare["git"]) == ["HEAD", "objects", "objects\\pack", "refs", "refs\\heads"]
+    assert bare["none"].startswith("protected-descendants:")
+    assert bare["build"].startswith("repository-needs-backup:")
+    assert out["late_repo"] == {"status": "LEFT", "reason": "tree-changed"}
+    assert (victim / "proj.git" / "HEAD").exists()
+    assert (victim / "late" / "HEAD").exists()
+
+
+@needs_windows
+def test_a_git_junction_is_a_link_not_a_git_entry(arena):
+    target = arena["outside"] / "realgit"
+    make_layout(target)
+    victim = arena["work"] / "junc"
+    write(victim / "a.txt")
+    make_junction(victim / ".git", target)
+    body = """
+$e = Get-OwnerAcceptanceEvidence -Path $data.victim
+Write-Result ([ordered]@{
+    git = @($e.GitDirPaths); links = $e.LinksInside; root_repo = $e.RootIsRepository; tokens = @($e.Tokens)
+    plain = (Try-Build $null 'p0'); unlinked = (Try-Build 'links-unlinked' 'p1')
+})
+"""
+    out = run(arena, body, victim=victim)
+    assert out["git"] == []
+    assert out["links"] == 1
+    assert out["root_repo"] is False
+    assert out["tokens"] == []
+    assert out["plain"].startswith("links-not-unlinked:")
+    assert out["unlinked"] == "created"
+    assert (target / "HEAD").exists()
+    os.rmdir(victim / ".git")

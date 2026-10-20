@@ -4,12 +4,12 @@
 . (Join-Path $PSScriptRoot 'execution_log.ps1')
 . (Join-Path $PSScriptRoot 'quarantine.ps1')
 
-$script:BaselineHardPatterns = @('[\\/]\.git($|[\\/])')
+$script:BaselineGitPatterns = @('[\\/]\.git($|[\\/])')
 $script:BaselineSoftPatterns = @(
     '[\\/]node_modules($|[\\/])', '[\\/]\.venv($|[\\/])',
     '[\\/]site-packages($|[\\/])', '\.dist-info($|[\\/])'
 )
-$script:BaselineProtectedPatterns = @($script:BaselineHardPatterns) + @($script:BaselineSoftPatterns)
+$script:BaselineProtectedPatterns = @($script:BaselineGitPatterns) + @($script:BaselineSoftPatterns)
 $script:Config = $null
 $script:ConfigState = $null
 $script:ConfigLoadedPath = $null
@@ -137,16 +137,25 @@ function Get-ProtectionRegexes {
     $patterns = New-Object 'System.Collections.Generic.List[regex]'
     $soft = New-Object 'System.Collections.Generic.List[regex]'
     $paths = New-Object 'System.Collections.Generic.List[regex]'
+    $git = New-Object 'System.Collections.Generic.List[regex]'
     $softBudget = New-Object 'System.Collections.Generic.List[string]'
+    $gitBudget = New-Object 'System.Collections.Generic.List[string]'
     foreach ($pattern in @($script:BaselineSoftPatterns)) { $softBudget.Add([string]$pattern) }
+    foreach ($pattern in @($script:BaselineGitPatterns)) { $gitBudget.Add([string]$pattern) }
     foreach ($pattern in @($script:ProtectedPatterns)) {
         $regex = New-Object System.Text.RegularExpressions.Regex -ArgumentList ([string]$pattern), $options
         $patterns.Add($regex)
-        if ($softBudget.Remove([string]$pattern)) { $soft.Add($regex) }
+        if ($gitBudget.Remove([string]$pattern)) { $git.Add($regex) }
+        elseif ($softBudget.Remove([string]$pattern)) { $soft.Add($regex) }
     }
     foreach ($pattern in @($script:ProtectedPathPatterns)) { $paths.Add((New-Object System.Text.RegularExpressions.Regex -ArgumentList ([string]$pattern), $options)) }
-    $script:ProtectionRegexCache = [pscustomobject]@{ Patterns = $patterns.ToArray(); Soft = $soft.ToArray(); Paths = $paths.ToArray() }
+    $script:ProtectionRegexCache = [pscustomobject]@{ Patterns = $patterns.ToArray(); Soft = $soft.ToArray(); Git = $git.ToArray(); Paths = $paths.ToArray() }
     return $script:ProtectionRegexCache
+}
+
+function Get-GitProtectionRegexes {
+    $set = Get-ProtectionRegexes
+    @($set.Git)
 }
 
 function Get-AllProtectionRegexes {
@@ -161,6 +170,7 @@ function Get-SoftProtectionRegexes {
 
 $script:DescendantMatcherProvider = { Get-AllProtectionRegexes }
 $script:SoftDescendantMatcherProvider = { Get-SoftProtectionRegexes }
+$script:GitDescendantMatcherProvider = { Get-GitProtectionRegexes }
 
 function Get-DeleteDenial {
     param([string]$Path, [bool]$IsLink = $false)
@@ -755,10 +765,14 @@ function New-DeleteWalkGuard {
         }
         $set = Get-ProtectionRegexes
         foreach ($regex in (@($set.Patterns) + @($set.Paths))) {
-            $isSoft = $false
-            foreach ($soft in @($set.Soft)) { if ([object]::ReferenceEquals($regex, $soft)) { $isSoft = $true; break } }
-            if ($isSoft) { $guard.AddSoft($regex) } else { $guard.AddHard($regex) }
+            $kind = 'hard'
+            foreach ($soft in @($set.Soft)) { if ([object]::ReferenceEquals($regex, $soft)) { $kind = 'soft'; break } }
+            foreach ($gitRegex in @($set.Git)) { if ([object]::ReferenceEquals($regex, $gitRegex)) { $kind = 'git'; break } }
+            if ($kind -eq 'soft') { $guard.AddSoft($regex) }
+            elseif ($kind -eq 'git') { $guard.AddGit($regex) }
+            else { $guard.AddHard($regex) }
         }
+        foreach ($rel in @($Snapshot.GitDirPaths)) { if ($null -ne $rel) { $guard.AllowGitDir([string]$rel) } }
         foreach ($rel in @($Snapshot.SecretPaths)) { if ($null -ne $rel) { $guard.AllowSecret([string]$rel) } }
         foreach ($rel in @($Snapshot.DevTreePaths)) { if ($null -ne $rel) { $guard.AllowDevTree([string]$rel) } }
         foreach ($rel in @($Snapshot.LinkPaths)) { if ($null -ne $rel) { $guard.AllowLink([string]$rel) } }
@@ -897,6 +911,8 @@ function Invoke-SafeDeleteCore {
             DevTreeCount       = [int]$live.DevTreeCount
             SecretSetSha256    = $live.SecretSetSha256
             DevTreeSetSha256   = $live.DevTreeSetSha256
+            GitDirCount        = [int]$live.GitDirCount
+            GitDirSetSha256    = $live.GitDirSetSha256
         }
         $strict = Get-DescendantRefusal -Snapshot $recorded -Rule $strictRule
         if ($null -ne $strict) { return & $refuse $strict }

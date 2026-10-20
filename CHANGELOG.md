@@ -16,7 +16,7 @@ Not yet tagged; builds on the untagged 1.1.0 content below.
   `secret-named-descendants` and `protected-descendants` only while the hash
   equals the live set; otherwise the item is refused as `secrets-set-changed` or
   `devtree-set-changed` by the builder, `Test-PlanItemExecutable` and
-  `Invoke-SafeDelete`. A nested `.git`, deny-core paths, configured protections
+  `Invoke-SafeDelete`. A nested `.git` (unless its own token below), deny-core paths, configured protections
   (even one that repeats a baseline pattern), unsafe names, unreadable
   descendants and links are never accepted this way, also under a
   secret-shaped folder. The acceptance binds names (relative paths) plus the
@@ -24,11 +24,23 @@ Not yet tagged; builds on the untagged 1.1.0 content below.
   is generic for a name set. Each set hash is computed incrementally over
   length-prefixed UTF-8 names; a name with a character below `0x20` makes the
   tree unverifiable.
-- `Get-OwnerAcceptanceEvidence -Path` returns both lists, both hashes and the
-  tokens to show the owner before they accept.
+- Token `gitdirs-accepted:<sha256>`: nested `.git` entries (directories or
+  worktree pointer files), directories with the git directory layout (bare
+  repositories, `--separate-git-dir` targets) and what is protected only by
+  living under them form a
+  third bound set (`GitDirSetSha256`, `GitDirCount`, `GitDirPaths`); a mismatch
+  is `gitdirs-set-changed`. A `.git` matched by a configured pattern stays hard.
+  An item whose root is a repository also needs a meaningful `backup` text (a
+  string of 3 to 200 visible characters that is not `none`, `null`, `n/a`, `-`,
+  `no`, `nil`, `false` or `0`), else `repository-needs-backup`; the skill records it and never makes or verifies
+  the backup, which is the owner's and the coordinator's responsibility. It
+  binds names only.
+- `Get-OwnerAcceptanceEvidence -Path` returns the lists, the hashes,
+  `RootIsRepository` and the tokens to show the owner before they accept.
 - The directory delete scans the tree again and walks it with the accepted
-  sets: a secret-shaped name, a hard-protected path, a dev-environment path or a
-  link that the last check did not see stops it as `tree-changed`.
+  sets: a secret-shaped name, a `.git` entry, a hard-protected path, a
+  dev-environment path or a link that the last check did not see stops it as
+  `tree-changed`.
 - `irrecoverable` items run as `delete` or `empty-dir-delete` when the `rule`
   holds `irrecoverable-accepted` and the caller passes
   `-IrrecoverableConfirmedBy <text>` (new parameter of `Invoke-SafeDelete`,

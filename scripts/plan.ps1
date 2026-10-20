@@ -36,6 +36,9 @@ $script:SnapshotMaxEntriesCeiling = 1000000
 $script:SnapshotBudgetDefault = 600
 $script:SnapshotBudgetFloor = 10
 $script:SnapshotBudgetCeiling = 7200
+$script:BackupMaxLength = 200
+$script:BackupMinVisible = 3
+$script:BackupDenyWords = @('none', 'null', 'n/a', '-', 'no', 'nil', 'false', '0')
 $script:ConfirmerMaxLength = 120
 $script:ConfirmerMinVisible = 3
 
@@ -375,6 +378,8 @@ function Get-DescendantRefusal {
     $linksUnlinked = Test-RuleToken -Rule $Rule -Token 'links-unlinked'
     $secretsBound = Get-BoundAcceptance -Rule $Rule -Prefix 'secrets-accepted'
     $devBound = Get-BoundAcceptance -Rule $Rule -Prefix 'devtree-accepted'
+    $gitBound = Get-BoundAcceptance -Rule $Rule -Prefix 'gitdirs-accepted'
+    $gitDirs = [int](Get-PlanField -Source $Snapshot -Name 'GitDirCount')
     $secrets = [int](Get-PlanField -Source $Snapshot -Name 'SecretShaped')
     $links = [int](Get-PlanField -Source $Snapshot -Name 'LinksInside')
     $hard = [int](Get-PlanField -Source $Snapshot -Name 'ProtectedHardCount')
@@ -389,12 +394,36 @@ function Get-DescendantRefusal {
         if (-not (Test-BoundSetMatches -Bound $devBound -Count $soft -Live (Get-PlanField -Source $Snapshot -Name 'DevTreeSetSha256'))) { return 'devtree-set-changed' }
     }
     elseif ($soft -gt 0) { return 'protected-descendants' }
+    if ($gitBound.Present) {
+        if (-not (Test-BoundSetMatches -Bound $gitBound -Count $gitDirs -Live (Get-PlanField -Source $Snapshot -Name 'GitDirSetSha256'))) { return 'gitdirs-set-changed' }
+    }
+    elseif ($gitDirs -gt 0) { return 'protected-descendants' }
     $allowed = 0
     if ($secretsBound.Present) { $allowed += $secrets }
     if ($linksUnlinked) { $allowed += $links }
     if ($devBound.Present) { $allowed += $soft }
+    if ($gitBound.Present) { $allowed += $gitDirs }
     if ([int](Get-PlanField -Source $Snapshot -Name 'ProtectedCount') -gt $allowed) { return 'protected-descendants' }
     return $null
+}
+
+function Get-RepositoryRefusal {
+    param($Snapshot, $Backup)
+    if ([string](Get-PlanField -Source $Snapshot -Name 'Kind') -ne 'directory') { return $null }
+    if ((Get-PlanField -Source $Snapshot -Name 'RootIsRepository') -ne $true) { return $null }
+    if (-not (Test-BackupValue -Backup $Backup)) { return 'repository-needs-backup' }
+    return $null
+}
+
+function Test-BackupValue {
+    param($Backup)
+    if ($Backup -isnot [string]) { return $false }
+    $clean = ([regex]::Replace($Backup, '[\p{Cc}\p{Cf}]', '')).Trim()
+    if ($clean.Length -gt $script:BackupMaxLength) { return $false }
+    if (([regex]::Replace($clean, '\s', '')).Length -lt $script:BackupMinVisible) { return $false }
+    $word = $clean.TrimEnd([char[]]'.,;:!?').Trim().ToLowerInvariant()
+    if ($word -in $script:BackupDenyWords) { return $false }
+    return $true
 }
 
 function Get-IrrecoverableRefusal {
@@ -535,9 +564,13 @@ function Get-PathSnapshot {
         DevTreeCount       = 0
         SecretSetSha256    = $null
         DevTreeSetSha256   = $null
+        GitDirCount        = 0
+        GitDirSetSha256    = $null
+        RootIsRepository   = $false
         SecretPaths        = @()
         DevTreePaths       = @()
         LinkPaths          = @()
+        GitDirPaths        = @()
         Unverifiable       = 0
     }
     $state = Get-PathState -Path $Path
@@ -587,6 +620,10 @@ function Get-PathSnapshot {
         $snapshot.SecretPaths = @($tree.SecretPaths)
         $snapshot.DevTreePaths = @($tree.DevTreePaths)
         $snapshot.LinkPaths = @($tree.LinkPaths)
+        $snapshot.GitDirPaths = @($tree.GitDirPaths)
+        $snapshot.GitDirCount = [int]$tree.GitDirCount
+        $snapshot.GitDirSetSha256 = $tree.GitDirSetSha256
+        $snapshot.RootIsRepository = [bool]$tree.RootIsRepository
         $snapshot.Unverifiable = [int]$tree.Unverifiable
         $snapshot.Complete = ($snapshot.Unverifiable -eq 0)
         $snapshot.State = 'present'
@@ -610,7 +647,12 @@ function Get-OwnerAcceptanceEvidence {
     $tokens = New-Object 'System.Collections.Generic.List[string]'
     if ($complete -and $null -ne $tree.SecretSetSha256) { $tokens.Add('secrets-accepted:' + $tree.SecretSetSha256) }
     if ($complete -and $null -ne $tree.DevTreeSetSha256) { $tokens.Add('devtree-accepted:' + $tree.DevTreeSetSha256) }
+    if ($complete -and $null -ne $tree.GitDirSetSha256) { $tokens.Add('gitdirs-accepted:' + $tree.GitDirSetSha256) }
     [pscustomobject]@{
+        GitDirCount        = [int]$tree.GitDirCount
+        GitDirPaths        = @($tree.GitDirPaths)
+        GitDirSetSha256    = $tree.GitDirSetSha256
+        RootIsRepository   = [bool]$tree.RootIsRepository
         Root               = $tree.Root
         Complete           = $complete
         Reason             = [string]$tree.Reason
@@ -800,6 +842,8 @@ function New-CleanupPlan {
             }
             $refusal = Get-DescendantRefusal -Snapshot $snapshot -Rule ([string]$rule)
             if ($null -ne $refusal) { throw "${refusal}: item $id" }
+            $repository = Get-RepositoryRefusal -Snapshot $snapshot -Backup (Get-PlanField -Source $raw -Name 'backup')
+            if ($null -ne $repository) { throw "${repository}: item $id" }
             $kind = $snapshot.Kind
             $bytes = $snapshot.Bytes
             $mtime = $snapshot.MtimeUtc
@@ -1149,6 +1193,8 @@ function Test-PlanItemExecutable {
     }
     $refusal = Get-DescendantRefusal -Snapshot $snapshot -Rule ([string](Get-PlanField -Source $item -Name 'rule'))
     if ($null -ne $refusal) { return New-PlanVerdict -Ok $false -Reason $refusal -ItemId $ItemId }
+    $repository = Get-RepositoryRefusal -Snapshot $snapshot -Backup (Get-PlanField -Source $item -Name 'backup')
+    if ($null -ne $repository) { return New-PlanVerdict -Ok $false -Reason $repository -ItemId $ItemId }
     if ($action -eq 'empty-dir-delete' -and (Get-DirectoryEmptyState -Path $verdict.Path) -ne 'empty') {
         return New-PlanVerdict -Ok $false -Reason 'dir-not-empty' -ItemId $ItemId
     }

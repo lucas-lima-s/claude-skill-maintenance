@@ -111,10 +111,12 @@ lives in `references/<scope>.md`.
   never from the agent's recommendation. The owner confirms the plan's hash and
   the helpers refuse a different one. Every batch is also written to an
   append-only execution log that is required by default.
-- **Owner acceptance is bound to the tree.** A folder with secret-shaped names
-  or a `node_modules`/`.venv` inside is refused unless the owner accepts that
-  exact set of names, by a hash the skill computes and rechecks at execution;
-  a nested `.git` and the configured protections are never accepted. An
+- **Owner acceptance is bound to the tree.** A folder with secret-shaped names,
+  a `node_modules`/`.venv` or a nested `.git` inside is refused unless the owner
+  accepts that exact set of names, by a hash the skill computes and rechecks at
+  execution (names only, not contents); a repository root also needs a recorded
+  backup, which the owner makes and checks. The configured protections are never
+  accepted. An
   `irrecoverable` delete also needs the owner's confirmation right before it
   runs (`SETUP.md`, section 11).
 - **Least privilege.** The skill does not pre-authorize `Bash` or `PowerShell`.

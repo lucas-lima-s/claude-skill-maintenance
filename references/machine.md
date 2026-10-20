@@ -37,8 +37,11 @@ scopes have their own files, `references/docker.md` and
   changed, when any item of the plan is still `pending`, when the item is not
   `approved` or its `evidence_state` is not `ok`, and when a tree holds
   secret-shaped or protected descendants unless the owner accepted that exact set
-  (`secrets-accepted:<hash>`, `devtree-accepted:<hash>` from
-  `Get-OwnerAcceptanceEvidence`). The `irrecoverable` class runs only as `delete`
+  (`secrets-accepted:<hash>`, `devtree-accepted:<hash>`,
+  `gitdirs-accepted:<hash>` from `Get-OwnerAcceptanceEvidence`; names only, not
+  contents), and when the item root is a repository without a `backup` value
+  (`repository-needs-backup`; making and checking that backup is the owner's
+  job, the helper only records it). The `irrecoverable` class runs only as `delete`
   or `empty-dir-delete` with the `irrecoverable-accepted` token and
   `-IrrecoverableConfirmedBy`, the owner's confirmation asked right before it
   (`SETUP.md`, section 11). At the final stage add `-Stage5` and

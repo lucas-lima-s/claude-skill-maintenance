@@ -166,14 +166,30 @@ same accepted names produce the same token. Both limits are deliberate (hashing
 contents would mean reading secrets), which is why the tokens are produced only
 by `Get-OwnerAcceptanceEvidence` for the folder the owner reviews.
 
-What it does not accept, by construction: a nested `.git` (history that may
-exist nowhere else), deny-core paths, anything matched by the owner's own
-`protected_paths` or `protected_patterns` (including a pattern that repeats a
-baseline one, since the owner wrote it on purpose), unrepresentable names,
-unreadable descendants and links (which keep their own `links-unlinked` rule).
-Every descendant goes through these hard checks first, also when it inherits the
-secret shape of a folder above it, so `credentials-service\.git` or a protected
-name under `.ssh` stays hard. Dev trees are soft because they are regenerable
+Nested `.git` entries are a third bound class. A cache clone, a pre-commit or
+plugin checkout, or an orphan worktree whose `.git` is a pointer file holds
+history that may exist nowhere else, so it is never swept along by a secrets or
+dev-tree token: it needs its own `gitdirs-accepted` token over the names of every
+`.git` entry, of every directory with the git directory layout (`HEAD` plus
+`objects` and `refs`, so bare repositories and `--separate-git-dir` targets are
+caught whatever their name), and of everything that is protected only because it
+lives under one. The layout check costs three existence probes per directory,
+which is cheap next to the enumeration itself; a damaged git directory missing
+one marker is not recognised. A `.git` junction or symbolic link stays a link.
+When the item root is itself a repository, the plan item must also name a
+`backup`; the skill records the text and refuses a meaningless one (not a
+string, fewer than 3 visible characters, more than 200, or a word such as
+`none`, `no`, `false` or `0`) as `repository-needs-backup`, but it never makes or
+verifies that backup, which stays the owner's and the coordinator's job. Like
+the other classes, this binds names only.
+
+What it does not accept, by construction: deny-core paths, anything matched by
+the owner's own `protected_paths` or `protected_patterns` (including a pattern
+that repeats a baseline one such as `.git`, since the owner wrote it on
+purpose), unrepresentable names, unreadable descendants and links (which keep
+their own `links-unlinked` rule). Every descendant goes through these hard
+checks first, also when it inherits the secret shape of a folder above it, so a
+protected name under `.ssh` stays hard. Dev trees are soft because they are regenerable
 from a lockfile; the classification uses the identity of the baseline matcher,
 not its text, so it cannot be widened by configuration. The walk is bounded: it
 stops at `snapshot_max_entries` (at most 1,000,000), at
@@ -184,8 +200,8 @@ names, so no joined string is built.
 
 The last check and the delete are not atomic. To close most of that window the
 delete scans the tree once more and then walks it with the accepted name sets:
-a secret-shaped name, a hard-protected path, a dev-environment path or a link
-that the check did not see stops the walk as `tree-changed` before anything is
+a secret-shaped name, a `.git` entry, a hard-protected path, a dev-environment
+path or a link that the check did not see stops the walk as `tree-changed` before anything is
 removed, and the walk applies the same test to each entry it deletes, so a name
 created during the delete stops it at that point.
 
