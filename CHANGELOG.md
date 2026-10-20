@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- A per-item execution log (`scripts/execution_log.ps1`,
+  `references/execution-log.md`): append-only JSONL with lot, action, path,
+  bytes, backup and status per item, secret-shaped paths recorded only as a
+  count and a short hash, repair of a truncated last line, and
+  `Test-BatchShouldStop` / `Test-ExecutionLogComplete`. `Invoke-SafeDelete`,
+  `Move-ToQuarantine` and `Invoke-QuarantineBatch` take an optional
+  `-ExecutionLog` and `-Lot`, record every outcome and refuse further items of a
+  lot after a failure; without them nothing changes.
+
 ## [1.1.0] - 2026-10-20
 
 ### Added

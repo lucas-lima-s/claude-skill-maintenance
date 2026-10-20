@@ -12,7 +12,14 @@ SCRIPTS = ROOT / "scripts"
 SCRIPT = SCRIPTS / "cleanup_helpers.ps1"
 CONFIG_EXAMPLE = ROOT / "config" / "maintenance.example.json"
 ALL_SCRIPTS = sorted(SCRIPTS.glob("*.ps1"))
-EXPECTED_SCRIPTS = {"cleanup_helpers.ps1", "denycore.ps1", "plan.ps1", "measure.ps1", "quarantine.ps1"}
+EXPECTED_SCRIPTS = {
+    "cleanup_helpers.ps1",
+    "denycore.ps1",
+    "plan.ps1",
+    "measure.ps1",
+    "quarantine.ps1",
+    "execution_log.ps1",
+}
 
 pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh is not installed")
 needs_windows = pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")

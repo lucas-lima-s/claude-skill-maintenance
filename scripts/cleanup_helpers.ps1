@@ -1,6 +1,7 @@
 . (Join-Path $PSScriptRoot 'denycore.ps1')
 . (Join-Path $PSScriptRoot 'plan.ps1')
 . (Join-Path $PSScriptRoot 'measure.ps1')
+. (Join-Path $PSScriptRoot 'execution_log.ps1')
 . (Join-Path $PSScriptRoot 'quarantine.ps1')
 
 $script:BaselineProtectedPatterns = @(
@@ -111,7 +112,7 @@ function New-DeleteResult {
     [pscustomobject]@{ Path = $Path; Status = $Status; Reason = $Reason }
 }
 
-function Invoke-SafeDelete {
+function Invoke-SafeDeleteCore {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -158,6 +159,55 @@ function Invoke-SafeDelete {
     $after = Get-PathState -Path $Path
     $status = if ($after -eq 'absent') { 'removed' } elseif ($after -eq 'present') { 'LEFT' } else { 'unknown' }
     New-DeleteResult -Path $Path -Status $status
+}
+
+function ConvertTo-DeleteLogStatus {
+    param([string]$Status, [string]$Reason)
+    switch -CaseSensitive ($Status) {
+        'removed' { return [pscustomobject]@{ Status = 'ok'; Reason = $Reason } }
+        'link removed' { return [pscustomobject]@{ Status = 'ok'; Reason = $Reason } }
+        'absent' { return [pscustomobject]@{ Status = 'skipped'; Reason = 'absent' } }
+        'LEFT' { return [pscustomobject]@{ Status = 'failed'; Reason = 'left-in-place' } }
+        'unknown' { return [pscustomobject]@{ Status = 'unknown'; Reason = $Reason } }
+        'PROTECTED' { return [pscustomobject]@{ Status = 'refused'; Reason = $Reason } }
+        'REFUSED' { return [pscustomobject]@{ Status = 'refused'; Reason = $Reason } }
+        'NO-PLAN' { return [pscustomobject]@{ Status = 'refused'; Reason = 'no-plan' } }
+        default { return [pscustomobject]@{ Status = 'unknown'; Reason = ('unmapped-status:' + $Status) } }
+    }
+}
+
+function Invoke-SafeDelete {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        $Plan = $null,
+        [string]$ItemId = '',
+        [switch]$Exempt,
+        $ExecutionLog = $null,
+        [string]$Lot = 'unassigned'
+    )
+    if ($null -eq $ExecutionLog) {
+        return Invoke-SafeDeleteCore -Path $Path -Plan $Plan -ItemId $ItemId -Exempt:$Exempt
+    }
+    if ($Lot -notmatch $script:ExecutionLogNamePattern -or $Lot.EndsWith('.')) {
+        return New-DeleteResult -Path $Path -Status 'REFUSED' -Reason 'invalid-lot'
+    }
+    $planItem = Get-ExecutionLogPlanItem -Plan $Plan -ItemId $ItemId
+    $bytes = $null
+    $backup = ''
+    if ($null -ne $planItem) {
+        $bytes = Get-PlanField -Source $planItem -Name 'bytes'
+        $backup = [string](Get-PlanField -Source $planItem -Name 'backup')
+    }
+    $stopped = $true
+    try { $stopped = Test-BatchShouldStop -Log $ExecutionLog -Lot $Lot } catch { $stopped = $true }
+    if ($stopped) {
+        $result = New-DeleteResult -Path $Path -Status 'REFUSED' -Reason 'batch-stopped'
+        return Register-ExecutionOutcome -Result $result -Log $ExecutionLog -Lot $Lot -Action 'delete' -Status 'refused' -Path $Path -Bytes $bytes -Backup $backup -Reason 'batch-stopped' -PlanItemId $ItemId
+    }
+    $result = Invoke-SafeDeleteCore -Path $Path -Plan $Plan -ItemId $ItemId -Exempt:$Exempt
+    $mapped = ConvertTo-DeleteLogStatus -Status ([string]$result.Status) -Reason ([string]$result.Reason)
+    Register-ExecutionOutcome -Result $result -Log $ExecutionLog -Lot $Lot -Action 'delete' -Status $mapped.Status -Path $Path -Bytes $bytes -Backup $backup -Reason $mapped.Reason -PlanItemId $ItemId
 }
 
 function Measure-Recovery {

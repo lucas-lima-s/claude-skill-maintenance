@@ -4,6 +4,9 @@ if (-not (Get-Command -Name Get-MaintVolume -ErrorAction SilentlyContinue)) {
 if (-not (Get-Command -Name Test-CleanupPlan -ErrorAction SilentlyContinue)) {
     . (Join-Path $PSScriptRoot 'plan.ps1')
 }
+if (-not (Get-Command -Name Register-ExecutionOutcome -ErrorAction SilentlyContinue)) {
+    . (Join-Path $PSScriptRoot 'execution_log.ps1')
+}
 
 $script:QuarantineClock = { [datetime]::UtcNow }
 $script:QuarantineFaultHook = $null
@@ -432,7 +435,7 @@ function Get-QuarantineLayout {
     }
 }
 
-function Move-ToQuarantine {
+function Move-ToQuarantineCore {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -623,6 +626,56 @@ function Move-ToQuarantine {
     }
 }
 
+function ConvertTo-QuarantineLogStatus {
+    param($Result)
+    $reason = [string]$Result.Reason
+    switch -CaseSensitive ([string]$Result.Status) {
+        'quarantined' { return [pscustomobject]@{ Status = 'ok'; Reason = $reason } }
+        'already-quarantined' { return [pscustomobject]@{ Status = 'skipped'; Reason = 'already-quarantined' } }
+        'partial' { return [pscustomobject]@{ Status = 'failed'; Reason = ('partial:' + $reason) } }
+        'failed' { return [pscustomobject]@{ Status = 'failed'; Reason = $reason } }
+        'refused' { return [pscustomobject]@{ Status = 'refused'; Reason = $reason } }
+        default { return [pscustomobject]@{ Status = 'unknown'; Reason = ('unmapped-status:' + [string]$Result.Status) } }
+    }
+}
+
+function Move-ToQuarantine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$QuarantineRoot,
+        [Parameter(Mandatory)]$PlanItem,
+        [Parameter(Mandatory)]$Plan,
+        [scriptblock]$IsSameVolume,
+        [scriptblock]$Clock,
+        [string]$RetentionClass = 'one-time-work',
+        [ValidateRange(0, 36500)][int]$RetentionDays = 0,
+        [string[]]$ExtraDeny = @(),
+        $ExecutionLog = $null,
+        [string]$Lot = 'unassigned'
+    )
+    $forward = @{}
+    foreach ($key in $PSBoundParameters.Keys) {
+        if ($key -notin @('ExecutionLog', 'Lot')) { $forward[$key] = $PSBoundParameters[$key] }
+    }
+    if ($null -eq $ExecutionLog) { return Move-ToQuarantineCore @forward }
+    $id = [string](Get-PlanField -Source $PlanItem -Name 'id')
+    if ($Lot -notmatch $script:ExecutionLogNamePattern -or $Lot.EndsWith('.')) {
+        return New-QuarantineResult -Status 'refused' -Reason 'invalid-lot' -Id $id
+    }
+    $stopped = $true
+    try { $stopped = Test-BatchShouldStop -Log $ExecutionLog -Lot $Lot } catch { $stopped = $true }
+    if ($stopped) {
+        $refused = New-QuarantineResult -Status 'refused' -Reason 'batch-stopped' -Id $id
+        return Register-ExecutionOutcome -Result $refused -Log $ExecutionLog -Lot $Lot -Action 'quarantine' -Status 'refused' -Path $Path -Bytes (Get-PlanField -Source $PlanItem -Name 'bytes') -Reason 'batch-stopped' -PlanItemId $id
+    }
+    $result = Move-ToQuarantineCore @forward
+    $mapped = ConvertTo-QuarantineLogStatus -Result $result
+    $amount = $result.Bytes
+    if ($null -eq $amount) { $amount = Get-PlanField -Source $PlanItem -Name 'bytes' }
+    Register-ExecutionOutcome -Result $result -Log $ExecutionLog -Lot $Lot -Action 'quarantine' -Status $mapped.Status -Path $Path -Bytes $amount -Backup ([string]$result.Destination) -Reason $mapped.Reason -PlanItemId $id
+}
+
 function Invoke-QuarantineBatch {
     [CmdletBinding()]
     param(
@@ -633,7 +686,9 @@ function Invoke-QuarantineBatch {
         [scriptblock]$Clock,
         [string]$RetentionClass = 'one-time-work',
         [int]$RetentionDays = 0,
-        [string[]]$ExtraDeny = @()
+        [string[]]$ExtraDeny = @(),
+        $ExecutionLog = $null,
+        [string]$Lot = 'unassigned'
     )
     if ($Plan -is [string]) { $Plan = Import-CleanupPlan -Path $Plan }
     $selected = @(Get-PlanField -Source $Plan -Name 'items') | Where-Object {
@@ -643,7 +698,11 @@ function Invoke-QuarantineBatch {
     $stopped = $false
     foreach ($item in @($selected)) {
         if ($stopped) {
-            $results.Add((New-QuarantineResult -Status 'not-attempted' -Reason 'batch-stopped' -Id ([string]$item.id)))
+            $skipped = New-QuarantineResult -Status 'not-attempted' -Reason 'batch-stopped' -Id ([string]$item.id)
+            if ($null -ne $ExecutionLog) {
+                $skipped = Register-ExecutionOutcome -Result $skipped -Log $ExecutionLog -Lot $Lot -Action 'quarantine' -Status 'skipped' -Path ([string]$item.path) -Bytes $item.bytes -Reason 'batch-stopped' -PlanItemId ([string]$item.id)
+            }
+            $results.Add($skipped)
             continue
         }
         $arguments = @{
@@ -657,6 +716,10 @@ function Invoke-QuarantineBatch {
         }
         if ($null -ne $IsSameVolume) { $arguments['IsSameVolume'] = $IsSameVolume }
         if ($null -ne $Clock) { $arguments['Clock'] = $Clock }
+        if ($null -ne $ExecutionLog) {
+            $arguments['ExecutionLog'] = $ExecutionLog
+            $arguments['Lot'] = $Lot
+        }
         $outcome = Move-ToQuarantine @arguments
         $results.Add($outcome)
         if ($outcome.Status -notin @('quarantined', 'already-quarantined')) { $stopped = $true }

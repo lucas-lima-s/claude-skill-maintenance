@@ -100,9 +100,10 @@ always-on background service writes to continuously.
 
 | Script | Runtime | Purpose |
 |---|---|---|
-| `scripts/cleanup_helpers.ps1` | PowerShell | Entry point: safe-delete primitives, free-space delta report, root-junk sweep, empty-folder sweep, config loading. Dot-sources the four PowerShell modules below. Dot-source it, then call its functions. |
+| `scripts/cleanup_helpers.ps1` | PowerShell | Entry point: safe-delete primitives, free-space delta report, root-junk sweep, empty-folder sweep, config loading. Dot-sources the five PowerShell modules below. Dot-source it, then call its functions. |
 | `scripts/denycore.ps1` + `scripts/denycore.json` | PowerShell | The denial core (`Test-DenyPath`) and the tri-state path check (`Get-PathState`). The JSON lists what is never touched and the secret-shaped names. |
 | `scripts/plan.ps1` | PowerShell | Hashed cleanup plans (`New-CleanupPlan`, `Test-CleanupPlan`, `Assert-PlanItemUnchanged`) that the delete helper checks. |
+| `scripts/execution_log.ps1` | PowerShell | Per-item execution log (`New-ExecutionLog`, `Add-ExecutionLogEntry`, `Test-BatchShouldStop`, `Test-ExecutionLogComplete`); the delete and quarantine helpers take an optional `-ExecutionLog`. See `references/execution-log.md`. |
 | `scripts/measure.ps1` | PowerShell | Allocated size, free-space samples and the contamination check. Read-only. |
 | `scripts/quarantine.ps1` | PowerShell | Cross-volume move with an inventory, a JSONL receipt and `Restore-Quarantine`. |
 | `scripts/git_predicates.py` | `$SKILLS_PYTHON` | Branch classification, bundle-first deletion, orphan worktrees, unpublished commits and the live-session guard. Every command is a dry run until `--apply`. |
