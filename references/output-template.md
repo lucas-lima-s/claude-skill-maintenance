@@ -17,7 +17,7 @@ claude
   Pasta de skills: <ok | itens do skills_sync>
   Cache e debug: N MB
   Caches de skills: N MB
-  Cache de marketplace de plugins: N MB (se confirmado)
+  Cache de marketplace de plugins: N MB (somente relatório)
   Estado transitório (mais de N dias): N itens, N MB
   Arquivos órfãos removidos: N
   Resíduos de segredos em texto: <nenhum | caminhos>

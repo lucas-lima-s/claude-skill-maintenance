@@ -38,6 +38,12 @@ array, never `-f`) and writes the `result` line, with the log action name
 `unknown`) and `Reason`; a `failed` or `unknown` outcome stops the lot, and
 `refused: engine-unavailable` is `not covered`, never success.
 
+The token is not optional in apply mode: pass back exactly the `plan_sha256`
+the owner confirmed (`(Test-CleanupPlan -Plan <plan>).ComputedSha256` shown
+before the approval) as `-ExpectedPlanSha256`. A call without it, or with the
+hash of a plan rebuilt after the approval, is refused before the engine is
+touched; a rebuilt plan needs the owner's confirmation of its new hash.
+
 ## 1. Report (read-only)
 
 Inventory without changing anything: containers with `docker ps -a` (stopped
@@ -67,6 +73,10 @@ keep the volume "in use". With no such image the content is `unknown`. In
 - A volume whose content is `unknown`, or that holds database files (for example
   `PG_VERSION`, `ibdata1`, `mysql`, `*.rdb`), stays. Named volumes are handled
   the same way, one at a time.
+- An anonymous volume that holds data of any kind is never removed because it
+  is anonymous or unreferenced: the owner decides it explicitly, item by item,
+  after seeing its size, dates, labels and top-level names. A batch answer such
+  as "remove the dangling volumes" does not cover a volume with data.
 - A database volume is offered only after its owner made a dump and a restore of
   that dump was tested in an isolated container; the image needed for that
   restore stays protected from the image step.

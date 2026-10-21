@@ -302,3 +302,96 @@ def test_remove_empty_folders_skips_a_missing_root_silently(tmp_path):
     result = run_helper(f"Remove-EmptyFolders -Root {ps_quote(tmp_path / 'nope')}")
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == ""
+
+
+OWNER_CACHE_BODY = r"""
+$base = $env:OWNER_CACHE_ROOT
+$out = [ordered]@{}
+$script:OwnerLocationCache['seeded-value'] = 'seeded-result'
+$out.seeded = ConvertTo-OwnerLocation -Value 'seeded-value'
+$script:ProgramOwnerCache = [pscustomobject]@{ Uninstall = @(); Service = @(); Process = @(); Failed = @() }
+$script:ProgramOwnerBuiltUtc = [datetime]::UtcNow
+$null = Get-ProgramOwnerSources
+$out.kept_in_ttl = $script:OwnerLocationCache.ContainsKey('seeded-value')
+$null = Get-ProgramOwnerSources -UninstallProvider { @() } -ServiceProvider { @() } -ProcessProvider { @() }
+$out.cleared_on_rebuild = -not $script:OwnerLocationCache.ContainsKey('seeded-value')
+$script:OwnerLocationCache['seeded-value'] = 'seeded-result'
+$script:ProgramOwnerBuiltUtc = [datetime]::UtcNow.AddHours(-1)
+$script:UninstallProvider = { @() }
+$script:ServiceProvider = { @() }
+$script:ProcessProvider = { @() }
+$null = Get-ProgramOwnerSources
+$out.cleared_after_ttl = -not $script:OwnerLocationCache.ContainsKey('seeded-value')
+$script:UninstallProvider = $null
+$script:ServiceProvider = $null
+$script:ProcessProvider = $null
+$target = Join-Path $base 'unverifiable-target'
+$script:OwnerLocationCache[$target] = $null
+$out.cached_null = (Test-ProgramOwnedPath -Path $target).Kind
+$script:OwnerLocationCache = @{}
+$entries = @(1..40 | ForEach-Object { [pscustomobject]@{ Name = "app$_"; InstallLocation = (Join-Path $base "programs\app$_") } })
+$script:ProgramOwnerCache = [pscustomobject]@{ Uninstall = $entries; Service = @(); Process = @(); Failed = @() }
+$script:ProgramOwnerBuiltUtc = [datetime]::UtcNow
+$null = Get-DenyCore
+$script:normalizations = 0
+$original = ${function:ConvertTo-DenyPath}
+${function:ConvertTo-DenyPath} = { param([string]$Path) $script:normalizations++; & $original -Path $Path }
+$kinds = @(1..10 | ForEach-Object { [string](Test-ProgramOwnedPath -Path (Join-Path $base "data\item$_")) })
+$owned = Test-ProgramOwnedPath -Path (Join-Path $base 'programs\app7\cache')
+$out.normalizations = $script:normalizations
+$out.unowned = @($kinds | Where-Object { $_ }).Count
+$out.owned = '{0}|{1}' -f $owned.Kind, $owned.Name
+ConvertTo-Json -InputObject $out -Compress
+"""
+
+
+def test_owner_location_cache_normalizes_each_value_once_and_resets_with_the_owner_sources(tmp_path):
+    result = run_helper(OWNER_CACHE_BODY, env={"OWNER_CACHE_ROOT": str(tmp_path)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out["seeded"] == "seeded-result"
+    assert out["kept_in_ttl"] is True
+    assert out["cleared_on_rebuild"] is True
+    assert out["cleared_after_ttl"] is True
+    assert out["cached_null"] == "unverifiable"
+    assert out["unowned"] == 0
+    assert out["owned"] == "uninstall|app7"
+    assert out["normalizations"] <= 40 + 11
+
+
+NEVER_TOUCH_BODY = r"""
+$profileRoot = $env:USERPROFILE
+$document = Get-CatalogDocument -CatalogPath (Join-Path (Split-Path -Parent $env:NEVER_TOUCH_SCRIPTS) 'config\catalog.json')
+$out = [ordered]@{}
+foreach ($relative in ($env:NEVER_TOUCH_PATHS -split '\|')) {
+    $out[$relative] = [string](Get-NeverTouchRefusal -Document $document -ResolvedPath (Join-Path $profileRoot $relative))
+}
+ConvertTo-Json -InputObject $out -Compress
+"""
+
+
+def test_the_delete_helper_refuses_live_agent_tool_state_but_not_transcripts(tmp_path):
+    expected = {
+        ".claude/plugins/cache/market/plugin": "never-touch:agent-cli-plugins",
+        ".claude/plugins": "never-touch:agent-cli-plugins",
+        ".claude": "never-touch:agent-cli-plugins",
+        ".claude/settings.local.json": "never-touch:agent-cli-settings",
+        ".claude/sessions/4242.json": "never-touch:agent-cli-live-sessions",
+        ".codex/auth.json": "never-touch:codex-auth",
+        ".codex/config.toml": "never-touch:codex-config",
+        ".codex/sqlite/state.db": "never-touch:codex-state-database",
+        ".codex/.codex-global-state.json": "never-touch:codex-global-state",
+        ".claude/projects/workspace/transcript.jsonl": "",
+        ".codex/sessions/2026/10/01/rollout.jsonl": "",
+        ".codex/.tmp": "",
+        ".claude/cache/old.bin": "",
+    }
+    expected = {key.replace("/", "\\"): value for key, value in expected.items()}
+    env = {
+        "USERPROFILE": str(tmp_path),
+        "NEVER_TOUCH_SCRIPTS": str(SCRIPT.parent),
+        "NEVER_TOUCH_PATHS": "|".join(expected),
+    }
+    result = run_helper(NEVER_TOUCH_BODY, env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == expected

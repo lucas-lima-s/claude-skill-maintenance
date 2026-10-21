@@ -23,7 +23,8 @@ $script:MaxPlanItems = 50000
 $script:PlanScriptsRoot = $PSScriptRoot
 $script:ProvenanceCodeFiles = @(
     'denycore.ps1', 'denycore.json', 'plan.ps1', 'cleanup_helpers.ps1',
-    'quarantine.ps1', 'measure.ps1', 'execution_log.ps1', 'executors.ps1'
+    'quarantine.ps1', 'measure.ps1', 'execution_log.ps1', 'executors.ps1',
+    'run_batch.ps1', 'batch_monitor.ps1'
 )
 $script:ProvenanceCodeExtensions = @('.ps1', '.py', '.json')
 $script:SyncRootVariables = @('OneDrive', 'OneDriveConsumer', 'OneDriveCommercial')

@@ -884,6 +884,97 @@
       "lastVerified": "2026-10-20",
       "status": "verified",
       "notes": "Profile state of the desktop agent app; the scope guide lists it as never touch, so generic cache entries must not reach into it."
+    },
+    {
+      "id": "agent-cli-plugins",
+      "pattern": "%USERPROFILE%\\.claude\\plugins",
+      "type": "installer",
+      "minAgeDays": 30,
+      "exempt": false,
+      "regenCost": "high",
+      "ownerCheck": "process",
+      "neverTouch": true,
+      "lastVerified": "2026-10-21",
+      "status": "verified",
+      "notes": "Installed plugins, marketplaces and their cache of the agent CLI. Running sessions load code from here without holding the files open, so the in-use guard cannot see them and a deletion breaks live sessions. Report only."
+    },
+    {
+      "id": "agent-cli-settings",
+      "pattern": "%USERPROFILE%\\.claude\\settings*.json",
+      "type": "installer",
+      "minAgeDays": 30,
+      "exempt": false,
+      "regenCost": "high",
+      "ownerCheck": "none",
+      "neverTouch": true,
+      "lastVerified": "2026-10-21",
+      "status": "verified",
+      "notes": "User settings of the agent CLI, read by every running session. Report only."
+    },
+    {
+      "id": "agent-cli-live-sessions",
+      "pattern": "%USERPROFILE%\\.claude\\sessions",
+      "type": "installer",
+      "minAgeDays": 30,
+      "exempt": false,
+      "regenCost": "high",
+      "ownerCheck": "process",
+      "neverTouch": true,
+      "lastVerified": "2026-10-21",
+      "status": "verified",
+      "notes": "Registry of the running sessions of the agent CLI, not transcripts. Report only."
+    },
+    {
+      "id": "codex-auth",
+      "pattern": "%USERPROFILE%\\.codex\\auth.json",
+      "type": "installer",
+      "minAgeDays": 30,
+      "exempt": false,
+      "regenCost": "high",
+      "ownerCheck": "none",
+      "neverTouch": true,
+      "lastVerified": "2026-10-21",
+      "status": "verified",
+      "notes": "Sign-in state of the Codex CLI; deleting it logs out every running session. Report only."
+    },
+    {
+      "id": "codex-config",
+      "pattern": "%USERPROFILE%\\.codex\\config.toml",
+      "type": "installer",
+      "minAgeDays": 30,
+      "exempt": false,
+      "regenCost": "high",
+      "ownerCheck": "none",
+      "neverTouch": true,
+      "lastVerified": "2026-10-21",
+      "status": "verified",
+      "notes": "User configuration of the Codex CLI. Report only."
+    },
+    {
+      "id": "codex-state-database",
+      "pattern": "%USERPROFILE%\\.codex\\sqlite",
+      "type": "installer",
+      "minAgeDays": 30,
+      "exempt": false,
+      "regenCost": "high",
+      "ownerCheck": "process",
+      "neverTouch": true,
+      "lastVerified": "2026-10-21",
+      "status": "verified",
+      "notes": "State database of the Codex CLI used by running sessions. Report only."
+    },
+    {
+      "id": "codex-global-state",
+      "pattern": "%USERPROFILE%\\.codex\\.codex-global-state.json",
+      "type": "installer",
+      "minAgeDays": 30,
+      "exempt": false,
+      "regenCost": "high",
+      "ownerCheck": "none",
+      "neverTouch": true,
+      "lastVerified": "2026-10-21",
+      "status": "verified",
+      "notes": "Global state file of the Codex CLI. Report only."
     }
   ]
 }

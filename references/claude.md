@@ -149,16 +149,25 @@ may be removed with `-Exempt -CatalogId <that id>`; every other match is a plan
 item under the R rule. Never touch a skill's `.git/`, `.venv/` or `data/`
 working state. Report space freed per skill and in total.
 
-## 2.8 Plugin marketplace cache (`~/.claude/plugins/cache/`)
+## 2.8 Plugin marketplace cache (`~/.claude/plugins/cache/`, report-only)
 
-Re-cloned on the next plugin command. R rule.
+Report the size only:
 
 ```bash
 du -sh ~/.claude/plugins/cache/* 2>/dev/null
 ```
 
-Never touch `~/.claude/plugins/` itself or its siblings (`installed_plugins.json`,
-`marketplaces/`, `data/`).
+Running sessions load plugin code from this tree without holding its files
+open, so the in-use guard cannot see them and a deletion breaks every live
+session. The whole `~/.claude/plugins/` tree (cache, `installed_plugins.json`,
+`marketplaces/`, `data/`) is the `neverTouch` catalog entry
+`agent-cli-plugins`: the helper refuses any path inside it, or above it, as
+`never-touch:agent-cli-plugins`. To reclaim the cache, the user closes every
+session and runs the CLI's own plugin commands. The same holds for
+`~/.claude/settings*.json` (`agent-cli-settings`) and the live session registry
+`~/.claude/sessions/` (`agent-cli-live-sessions`). Transcripts under
+`~/.claude/projects/` are not covered by these entries: they stay plan items
+under the R rule (2.1), deleted only as owner-accepted `irrecoverable` items.
 
 ## 2.9 Transient state rotation (plan items, R rule)
 
@@ -201,7 +210,7 @@ for f in ~/.claude/*.md; do
 done
 find ~/.claude -maxdepth 4 -type f \( -name "*.bak" -o -name "*.old" -o -name "*freshtest*" \) \
   ! -path "*/.venv/*" 2>/dev/null
-find ~/.claude/file-history ~/.claude/session-env ~/.claude/plugins/data \
+find ~/.claude/file-history ~/.claude/session-env \
   -mindepth 1 -maxdepth 1 -type d -empty 2>/dev/null
 ```
 

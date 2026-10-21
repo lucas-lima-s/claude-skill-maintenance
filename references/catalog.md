@@ -108,6 +108,15 @@ Some caches share a parent with data that is not regenerable. The pattern then n
 - Poetry: `pypoetry\Cache\cache` and `pypoetry\Cache\artifacts` are caches; `pypoetry\Cache\virtualenvs` holds the project virtual environments and is `neverTouch`. Nothing matches `pypoetry\Cache` itself.
 - Gradle: `.gradle\wrapper\dists`, `.gradle\daemon` and `.gradle\caches` are caches; `gradle.properties`, `init.d` and `scripts` are `neverTouch`. Nothing matches `.gradle` itself or `.gradle\wrapper`.
 
+## Live agent tool state
+
+The in-use guard only sees files a process holds open. An agent CLI loads its plugins, settings and session state and then closes the files, so a deletion passes the guard and breaks every running session. Such trees are `neverTouch`, which also refuses every folder above them:
+
+- `agent-cli-plugins` (`.claude\plugins`, including its cache), `agent-cli-settings` (`.claude\settings*.json`) and `agent-cli-live-sessions` (`.claude\sessions`, the registry of running sessions).
+- `codex-auth` (`.codex\auth.json`), `codex-config` (`.codex\config.toml`), `codex-state-database` (`.codex\sqlite`) and `codex-global-state` (`.codex\.codex-global-state.json`).
+
+Transcripts are not live state: `.claude\projects` and `.codex\sessions` have no entry, so their old files stay plan items under the R rule (an owner-accepted `irrecoverable` item). Add an entry here for any other tool whose deletion breaks a live session.
+
 ## Command items are not catalog entries
 
 The catalog only matches paths. Cleanup actions that have no path, such as `nvm uninstall <version>` or `poetry cache clear`, are recorded as plan items with `kind: command` and the measured target size. They never match a glob, the catalog does not nominate them, and the cross-check against a candidate list treats them as a manual authorized action (R20), not as a catalog gap. Do not add path patterns to imitate them.

@@ -60,7 +60,10 @@ root itself is never created):
    principal is inconclusive. A folder under a drive root usually inherits an
    entry for Users and is refused until the inheritance is broken. On other
    platforms the mode must have no group write and no access for others
-   (`0o700` or `0o750`).
+   (`0o700` or `0o750`). Prepare the root once, before the first plan: create
+   it with inheritance disabled and only your account, SYSTEM and
+   Administrators allowed. Otherwise every git plan of the run fails with
+   `cold-storage-unverified`, also on a dry run.
 
 Every path the command receives (`--cold-storage-root`, `--backup-dir`,
 `--dest`) is resolved to an absolute path first, before any check, and git is
@@ -510,7 +513,10 @@ user's confirmation. The agent running the skill passes its own PID with
 `--ignore-pid`. Once the user confirms that every other session on the
 repository is closed, pass `--confirmed-closed <repo>` (the same repository as
 `--repo`) together with `--confirmed-by <name>`; the recent-write check still
-applies. The confirmation is recorded in the verdict and, for a deletion, in the
+applies. The flag takes exactly one path and it must resolve to the `--repo`
+of that command: a comma-separated list of repositories never matches, so run
+one `delete` per repository with its own confirmation. Because the Windows
+scan is always partial, every local branch batch on Windows needs it. The confirmation is recorded in the verdict and, for a deletion, in the
 manifest (who confirmed, when, which repository and what the process scan
 returned).
 

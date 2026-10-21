@@ -30,6 +30,7 @@ $script:RegenerableCatalogTypes = @('cache', 'log', 'dump', 'updater', 'installe
 $script:ProgramOwnerTtlSeconds = 30
 $script:ProgramOwnerCache = $null
 $script:ProgramOwnerBuiltUtc = $null
+$script:OwnerLocationCache = @{}
 $script:UninstallProvider = $null
 $script:ServiceProvider = $null
 $script:ProcessProvider = $null
@@ -392,6 +393,7 @@ function Get-ProgramOwnerSources {
         $age = ([datetime]::UtcNow - $script:ProgramOwnerBuiltUtc).TotalSeconds
         if ($age -ge 0 -and $age -lt $script:ProgramOwnerTtlSeconds) { return $script:ProgramOwnerCache }
     }
+    $script:OwnerLocationCache = @{}
     if ($null -eq $UninstallProvider) { $UninstallProvider = $script:UninstallProvider }
     if ($null -eq $ServiceProvider) { $ServiceProvider = $script:ServiceProvider }
     if ($null -eq $ProcessProvider) { $ProcessProvider = $script:ProcessProvider }
@@ -457,10 +459,13 @@ function Get-DefaultProcessEntries {
 function ConvertTo-OwnerLocation {
     param([string]$Value)
     if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
+    if ($script:OwnerLocationCache.ContainsKey($Value)) { return $script:OwnerLocationCache[$Value] }
     $text = [System.Environment]::ExpandEnvironmentVariables($Value.Trim()).Trim('"')
     $normalized = ConvertTo-DenyPath -Path $text
-    if (-not $normalized.Ok -or $normalized.IsRoot) { return $null }
-    Resolve-DenyLongPath -Path $normalized.Path
+    $resolved = $null
+    if ($normalized.Ok -and -not $normalized.IsRoot) { $resolved = Resolve-DenyLongPath -Path $normalized.Path }
+    $script:OwnerLocationCache[$Value] = $resolved
+    $resolved
 }
 
 function Get-ServiceExecutablePath {

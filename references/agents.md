@@ -58,6 +58,15 @@ Never touch: `auth.json`, `config.toml`, `AGENTS.md`, `cap_sid`,
 `history.jsonl`, `memories/`, `skills/`, `rules/`, `plugins/`, `sandbox*/`,
 `sqlite/`, `vendor_imports/skills/`.
 
+A running CLI reads its state without holding the files open, so the in-use
+guard does not protect them. `auth.json`, `config.toml`, `sqlite/` and
+`.codex-global-state.json` are therefore `neverTouch` catalog entries
+(`codex-auth`, `codex-config`, `codex-state-database`, `codex-global-state`),
+and the helper refuses them, and every folder above them, as
+`never-touch:<entry id>`. `sessions/` has no such entry on purpose: it holds the
+transcripts, which stay plan items under the R rule above (the 30-day filter
+keeps the files of a live session out of the list).
+
 ## Shared skill root (`~/.agents/skills/`)
 
 Report-only, as 2.4. Runtime caches inside the resolved skill directories are

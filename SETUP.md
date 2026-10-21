@@ -122,6 +122,8 @@ unless `in_use_guard` is `false`.
 | `scripts/plan.ps1` | PowerShell | Hashed cleanup plans, schema 2 (`New-CleanupPlan`, `Test-CleanupPlan`, `Test-PlanItemExecutable`, `Assert-PlanItemUnchanged`) that the delete and move helpers check. See section 11. |
 | `scripts/execution_log.ps1` | PowerShell | Per-item, write-ahead execution log (`New-ExecutionLog`, `Add-ExecutionLogEntry`, `Test-BatchShouldStop`, `Test-ExecutionLogComplete`, `Resolve-ExecutionLogAttempt`); the delete and quarantine helpers take `-ExecutionLog` and `-Lot`, and refuse to run without a log unless `require_execution_log` is `false`. See `references/execution-log.md`. |
 | `scripts/executors.ps1` | PowerShell | Plan-gated executors for the actions that have no path (`docker-rmi`, `docker-volume-rm`, `docker-builder-prune`, `registry-delete`, `task-delete`); see section 11. |
+| `scripts/run_batch.ps1` | PowerShell | Sharded runner for a large list of owner-decided deletions (`Invoke-ShardedBatch`, `Invoke-BatchWorker`, `Get-BatchShards`); dot-sources `executors.ps1`. See section 13. |
+| `scripts/batch_monitor.ps1` | PowerShell | Read-only progress monitor of a sharded batch (`Invoke-BatchMonitor`). See section 13. |
 | `scripts/measure.ps1` | PowerShell | Allocated size, free-space samples and the contamination check. It only reads. |
 | `scripts/quarantine.ps1` | PowerShell | Cross-volume move of an approved `move` plan item, with the denial core, owner and handle guards, an inventory, a JSONL receipt, `Restore-Quarantine` and `Remove-Quarantine`. |
 | `scripts/git_predicates.py` | `$SKILLS_PYTHON` | Branch classification (`classify`), plan-gated bundle-first deletion (`delete`: local refs with an OID-pinned `git update-ref -d`, remote branches with a lease-pinned push), orphan worktrees, unpublished commits and the live-session guard. `delete` needs `--plan`, `--expected-plan-sha256`, `--execution-log` and `--cold-storage-root`; every command is a dry run until `--apply`, and a dry run still fetches and may clone into a throwaway folder (section 10). |
@@ -662,3 +664,174 @@ the lot. A typed `git branch -d` or the forced form is never part of this flow.
   and blocks that plan. To retry, rebuild the plan (a new hash), get the owner's
   confirmation of the new token and use a new lot. A corrupt line in the middle
   of a log stops everything for that log: start a new run id.
+
+## 13. Running a large batch
+
+Section 12 runs one plan in one process. A cleanup with thousands of decided
+items (a whole disk of old caches and dev trees) needs the sharded runner in
+`scripts/run_batch.ps1` and the monitor in `scripts/batch_monitor.ps1`. They
+add no new decision: every item still goes through `New-CleanupPlan` and
+`Invoke-SafeDelete` with `-Stage5`, the same guards and an execution log.
+
+### 13.1 Where the time goes
+
+Measured on a real run (24 logical cores, a fast SSD, hundreds of thousands of
+files):
+
+- One `Invoke-SafeDelete` costs about 0.23 s per item on a single thread. Before
+  the owner-location cache of 1.3.0 it cost about 0.9 s, most of it the
+  program-owner check normalising every uninstall, service and process entry
+  again for each item.
+- The first in-use check of a process builds a system handle snapshot, 7 to
+  13 s. It is reused for `in_use_cache_seconds`, then rebuilt.
+- A tree walk costs about 0.67 ms per entry, and it runs several times per item
+  (plan build, the check before the delete, the walk of the delete itself). A
+  tree of a few hundred thousand files takes minutes per walk. Verification is
+  the bottleneck, not deletion: removing 11 GB once verified took seconds.
+- The exclusive-open probe opens files one by one. With
+  `in_use_probe_max_files` at its default of 200, any directory with more files
+  is refused as `in-use-unknown`. At 20,000 the probe costs seconds; at
+  1,500,000 it took 24 minutes for one 7 GB cache.
+- Independent items scale with processes: 16 workers handled about 930 items a
+  minute on 24 logical cores.
+
+### 13.2 Tuning keys and their price
+
+| Key | Raise it when | What it costs |
+|---|---|---|
+| `in_use_probe_max_files` | Large caches are refused as `in-use-unknown` only because they have more files than the limit. | Time per item grows with the file count; the probe is exhaustive, so a huge tree can take tens of minutes. |
+| `in_use_cache_seconds` | Each worker spends a large share of its time rebuilding the handle snapshot. | A process that opens a file after the snapshot is not seen by the handle scan until the next rebuild; only the exclusive-open probe catches it. |
+| `snapshot_max_entries` | Trees above 200,000 entries are refused as `unknown`. | Memory and time per walk, paid by every walk of the item. |
+| `snapshot_budget_seconds` | A big tree on a slow disk runs out of time during the walk. | A stuck walk holds its worker for longer before it gives up. |
+
+Every key is part of the config hash, so changing one invalidates the plans
+built before the change; the runner builds its plans at run time and takes the
+hashes from the live files.
+
+### 13.3 The recipe
+
+The input is one JSON file: an array of rows, each with `id`, `path`,
+`recovery` (`regenerable`, `recoverable` or `irrecoverable`), `backup`, `rule`
+(a string or a list of tokens), `decision`, `decided_by` and `decided_utc`, and
+optionally `bytes` (used only to balance the shards), `action` (`delete` or
+`empty-dir-delete`), `catalog_id` and `evidence_state`. The owner reviews this
+file; its SHA-256 is the frozen-list hash that binds every plan of the run.
+
+This changes the approval model of section 12. There the owner confirms each
+plan's `plan_sha256`; here the workers build their chunk plans at run time and
+pass each plan's own hash to `Invoke-SafeDelete`, so no chunk hash is shown.
+What the owner confirms is the list, its total and the SHA-256 of the decided
+file (`Get-FileSha256`), passed as `-Frozen`; every chunk plan records it as
+`frozen_list_sha256` and the final stage checks it. It also differs from the
+sorted `id|path` convention of 12.2: here the frozen-list hash is the hash of
+the file itself, so any edit of the file after the confirmation refuses the
+run.
+
+```powershell
+. "<skill-dir>/scripts/run_batch.ps1"
+$null = Import-MaintenanceConfig
+$frozen = Get-FileSha256 -Path '<work-dir>/decided.json'
+$run = Invoke-ShardedBatch -ItemsPath '<work-dir>/decided.json' -WorkDir '<work-dir>/batch' -ColdRoot '<cold-storage-root>' -Frozen $frozen -RunId '<run-id>' -Workers 8 -ChunkSize 500
+$run.Refused
+```
+
+In a second terminal:
+
+```powershell
+. "<skill-dir>/scripts/batch_monitor.ps1"
+$null = Import-MaintenanceConfig
+Invoke-BatchMonitor -WorkDir '<work-dir>/batch' -IntervalSeconds 120
+```
+
+- The launcher refuses the whole run when the file's hash differs from
+  `-Frozen`, when two ids differ only in case, when the work folder or the cold
+  storage root is inside the skill folder (its files are part of the code hash),
+  or when a lot or run id would exceed 64 characters.
+- Rows that are not runnable are listed in `refused.json` and never planned:
+  any `decision` other than exactly `approved`, a missing `decided_by` or
+  `decided_utc`, an `evidence_state` other than `ok`, an action other than
+  `delete` or `empty-dir-delete`, `quarantine` recovery (moves go through
+  section 12.3), and an `irrecoverable` row without `irrecoverable-accepted` in
+  its `rule` or without `-IrrecoverableConfirmedBy`. The runner never adds a
+  token or a decision: owner acceptance tokens come only from the row.
+- Rows are sorted by `bytes`, largest first, and dealt round-robin, so the
+  largest items land in different shards and every item is in exactly one.
+- Each worker is a separate `pwsh` process with its own run id
+  `<run-id>-w<k>` and its own execution log under
+  `<cold-storage-root>/maintenance/<run-id>-w<k>/`. The log stops a whole plan
+  on any failure and is not safe for concurrent appends, so shards never share
+  one.
+- A worker cuts its shard into plans of at most `-ChunkSize` items (500 at
+  most) with lots `w<k>-c<nnn>`. When the builder rejects one item, it is
+  recorded as `plan-refused` and the plan is rebuilt without it; an error that
+  names no item fails the chunk as `plan-build-failed`. A path already gone is
+  recorded as `absent`.
+- After a `failed` or `unknown` result, or a stop signalled by the log, the
+  worker records its remaining items as `not-attempted` and ends as `stopped`;
+  the other shards go on.
+- `-Wait` makes the launcher wait for every worker and return their final
+  markers in `Outcomes`; without it, use the monitor.
+
+### 13.4 Files, monitoring and resuming
+
+| File in the work folder | Content |
+|---|---|
+| `refused.json` | Rows refused before planning, with the reason. |
+| `shard-w<k>.json` | The ids of shard `k`; the worker reads the rows from the decided file again, never from here. |
+| `workers.json` | Run id, process id and planned count of each shard. |
+| `results-w<k>.jsonl` | One line per item: status, reason, bytes, lot. |
+| `done-w<k>.txt` | The ids of the items that shard removed. |
+| `worker-w<k>.json` | `running` while it works, then `done`, `stopped` or `failed` with counters and the error. |
+| `plans/` | The chunk plans, named `<run-id>-w<k>-c<nnn>.json`. |
+
+The monitor prints one line per interval: free space of `config.drives`, and
+per shard its state, removed over planned, refused and failed counts and CPU
+seconds. A running shard whose counters and CPU did not move since the last
+line shows as `STALLED`; a shard whose process is gone without a final marker
+shows as `DEAD`. It ends with `ALL WORKERS ENDED`.
+
+To resume, run `Invoke-ShardedBatch` again with the same decided file and work
+folder: every id in any `done-w*.txt` is skipped and the rest is partitioned
+again, so shard `k` of the new run is not the old shard `k`. A worker refuses
+to start (`shard-log-stopped`) while the log of `<run-id>-w<k>` holds an open
+attempt or a `failed` or `unknown` result. Check the real state first. An open
+attempt can be closed with `Resolve-ExecutionLogAttempt`; a `failed` or
+`unknown` result stays in that log for good, so the resumed run needs a new
+`-RunId`. The done lists still apply under the new run id.
+
+### 13.5 Lessons and pitfalls
+
+- `New-CleanupPlan -Items` needs a plain array. Passing a
+  `System.Collections.Generic.List` of ordered dictionaries wrapped in `@()`
+  fails in PowerShell 7 with "Argument types do not match"; pass `.ToArray()`.
+- `git_predicates.py delete --confirmed-closed` takes one path, which must be
+  the same repository as `--repo`. A comma-separated list never matches, so run
+  one `delete` per repository with its own confirmation. On Windows the process
+  scan never sees working directories, so every local branch batch needs that
+  confirmation.
+- The cold storage root must have a restricted access list: a folder created
+  under a drive root inherits read access for Users, and every git plan then
+  fails with `cold-storage-unverified`. Create it with inheritance disabled
+  (`references/projects.md`).
+- The Docker, registry and scheduled task executors run in apply mode only with
+  the plan hash the owner confirmed passed back as `-ExpectedPlanSha256`
+  (`references/docker.md`).
+- The in-use guard only sees files that a process holds open. A live agent tool
+  (plugin cache, settings, sign-in and session state) reads its files and
+  closes them, so deleting them passes the guard and breaks every running
+  session. Those trees are `neverTouch` catalog entries
+  (`references/catalog.md`, "Live agent tool state"); add one for any other tool
+  that behaves like this.
+- Owner overrides of a guard are hashed tokens in the item's `rule`:
+  `secrets-accepted:<sha256>`, `devtree-accepted:<sha256>` and
+  `gitdirs-accepted:<sha256>` from `Get-OwnerAcceptanceEvidence` shown to the
+  owner, `irrecoverable-accepted` with `-IrrecoverableConfirmedBy`, and
+  `owner-order` for branches. A repository root also needs a `backup` text
+  (`repository-needs-backup`), and an owner-ordered branch on a remote whose PR
+  lookup is unavailable needs `no-pr-lookup`.
+- Windows Update cleanup through `cleanmgr /sagerun` frees much less than the
+  size of `SoftwareDistribution\Download` suggests. Measure it by the
+  free-space delta, never by the folder size.
+- Stalls come from verification of huge trees, not from deletion. Split such a
+  tree into its own item, give it its own shard if needed, and budget minutes
+  per walk.

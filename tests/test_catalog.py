@@ -753,3 +753,56 @@ def test_local_catalog_name_is_documented_for_gitignore():
 def test_deepcopy_of_a_catalog_validates_identically():
     clone = copy.deepcopy(CATALOG)
     assert catalog.validate_catalog(clone, (), TODAY) == STATUSES
+
+
+LIVE_AGENT_STATE = {
+    ".claude/plugins/cache/market/plugin/1.0.0": "agent-cli-plugins",
+    ".claude/plugins/installed_plugins.json": "agent-cli-plugins",
+    ".claude/settings.json": "agent-cli-settings",
+    ".claude/settings.local.json": "agent-cli-settings",
+    ".claude/sessions/4242.json": "agent-cli-live-sessions",
+    ".codex/auth.json": "codex-auth",
+    ".codex/config.toml": "codex-config",
+    ".codex/sqlite/state.db": "codex-state-database",
+    ".codex/.codex-global-state.json": "codex-global-state",
+}
+
+NOT_LIVE_AGENT_STATE = (
+    ".claude/projects/workspace/transcript.jsonl",
+    ".codex/sessions/2026/10/01/rollout.jsonl",
+    ".claude/cache/old.bin",
+    ".claude/settings-backup/old.json",
+)
+
+
+@pytest.mark.parametrize("relative", sorted(LIVE_AGENT_STATE))
+def test_live_agent_tool_state_is_never_touch(relative, tmp_path):
+    env = make_env(tmp_path)
+    target = Path(env["%USERPROFILE%"]) / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"state")
+    results = run([target], CATALOG, env)
+    assert results, relative
+    assert all(result.decision == "never-touch" for result in results)
+    assert any(LIVE_AGENT_STATE[relative] in result.entry_ids for result in results)
+
+
+@pytest.mark.parametrize("relative", NOT_LIVE_AGENT_STATE)
+def test_transcripts_and_caches_next_to_live_state_are_not_never_touch(relative, tmp_path):
+    env = make_env(tmp_path)
+    target = Path(env["%USERPROFILE%"]) / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"old")
+    assert not any(result.decision == "never-touch" for result in run([target], CATALOG, env))
+
+
+def test_live_agent_state_entries_are_report_only_and_never_exempt():
+    ids = set(LIVE_AGENT_STATE.values())
+    found = {entry["id"]: entry for entry in ENTRIES if entry["id"] in ids}
+    assert set(found) == ids
+    for entry in found.values():
+        assert entry["neverTouch"] is True and entry["exempt"] is False
+        assert STATUSES[entry["id"]] == "verified"
+    patterns = {entry["pattern"].lower() for entry in ENTRIES if entry["neverTouch"]}
+    assert r"%userprofile%\.claude\projects" not in patterns
+    assert r"%userprofile%\.codex\sessions" not in patterns

@@ -1,5 +1,52 @@
 # Changelog
 
+## [1.3.0]
+
+Not yet tagged; builds on the untagged 1.2.0 content below.
+
+### Added
+
+- `scripts/run_batch.ps1`, a sharded runner for a large list of owner-decided
+  deletions. `Invoke-ShardedBatch` checks the decided file against `-Frozen`
+  (its SHA-256), refuses rows that are not exactly `approved` or lack
+  `decided_by`, `decided_utc`, an `ok` evidence state, a path action or, for
+  `irrecoverable`, the `irrecoverable-accepted` token and
+  `-IrrecoverableConfirmedBy`; sorts the rest by `bytes` and deals them
+  round-robin to `-Workers` processes (`Get-BatchShards`). Each
+  `Invoke-BatchWorker` has its own run id `<run-id>-w<k>` and execution log,
+  builds plans of at most `-ChunkSize` (500) items with the live provenance
+  hashes, drops an item the builder rejects and rebuilds the plan, runs
+  `Invoke-SafeDelete -Stage5` per item, writes a results file and a done list,
+  stops its remaining chunks after a failure and refuses to start on a log with
+  a failure or an open attempt. A restart skips every id in any done list. The
+  work and cold storage folders may not be inside the skill folder.
+- `scripts/batch_monitor.ps1`: `Invoke-BatchMonitor` prints one line per
+  interval with the free space of `config.drives` and, per shard, its state,
+  removed, planned, refused and failed counts and CPU time, flags a shard whose
+  counters and CPU did not move as `STALLED`, and exits when every shard ended.
+- `neverTouch` catalog entries for live agent tool state that the in-use guard
+  cannot see: `agent-cli-plugins`, `agent-cli-settings`,
+  `agent-cli-live-sessions`, `codex-auth`, `codex-config`,
+  `codex-state-database` and `codex-global-state`. Transcripts keep no entry and
+  stay plan items under the R rule.
+- `SETUP.md`, section 13: throughput figures, the tuning keys and their price,
+  the sharding recipe, resuming, and a list of lessons and pitfalls from a real
+  run.
+
+### Changed
+
+- The program-owner check memoizes the normalised location of every uninstall,
+  service and process entry (`ConvertTo-OwnerLocation`), and resets the memo
+  whenever the owner sources are rebuilt; a delete costs about a quarter of the
+  time it did.
+- `run_batch.ps1` and `batch_monitor.ps1` are part of the plan's code hash.
+- The plugin marketplace cache of the `claude` scope is report-only, since the
+  whole `.claude\plugins` tree is `neverTouch`.
+- `references/docker.md`: the plan hash is required in apply mode, and an
+  anonymous volume with data needs an explicit owner decision.
+  `references/projects.md`: `--confirmed-closed` names one repository per
+  command, and the cold storage root needs a restricted access list.
+
 ## [1.2.0]
 
 Not yet tagged; builds on the untagged 1.1.0 content below.

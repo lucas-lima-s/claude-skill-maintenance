@@ -226,6 +226,7 @@ measurement, the log and the quarantine modules next to it; dot-source
 | `Remove-EmptyFolders` | Lists empty-directory candidates, deepest first, skipping protected/reparse paths and anything it cannot verify; it deletes nothing, and each folder goes through its own `empty-dir-delete` plan item |
 | `Get-CloudOnlyState` | Count cloud-only vs. local files under a path (by the `Offline` attribute) |
 | `Get-PathLocker` | Find which process holds a path open, when a delete/rename reports it's still there; the delete helper uses the same scan as its handle guard, which cannot see every writer |
+| `Invoke-ShardedBatch` / `Invoke-BatchWorker` / `Invoke-BatchMonitor` | Run a large list of owner-decided deletions in parallel (`scripts/run_batch.ps1`, `scripts/batch_monitor.ps1`): items sorted by size and dealt round-robin to worker processes, each with its own run id, execution log, chunked plans and done list, so one failure stops one shard and a restart resumes; the monitor prints per-shard progress and flags stalls. See `SETUP.md`, section 13 |
 
 See `docs/design-notes.md` for why the trickier two (`Invoke-SafeDelete`'s
 fallback and `Get-PathLocker`'s handle-table walk) exist and why the obvious

@@ -24,6 +24,8 @@ EXPECTED_SCRIPTS = {
     "quarantine.ps1",
     "execution_log.ps1",
     "executors.ps1",
+    "run_batch.ps1",
+    "batch_monitor.ps1",
 }
 
 pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh is not installed")

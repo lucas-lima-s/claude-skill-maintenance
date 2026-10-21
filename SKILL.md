@@ -164,7 +164,7 @@ Match the argument case-insensitively against a scope or alias; no other name is
    (other accounts, system roots, secret shapes, live links); the config only
    adds protections. The walk-through from `report` to a batch, the final stage
    (`-Stage5`, implying `-RequireFrozenList`) and the required execution log are
-   in `SETUP.md`, sections 11 and 12.
+   in `SETUP.md`, sections 11 and 12; a large decided list runs sharded, approved by the hash of the decided file (section 13).
 3. Prefer dry-run or list forms first (a listing without a delete,
    `winget upgrade` without `--all`) and show their output before the
    destructive form. Configs, shortcuts, task definitions and repository
