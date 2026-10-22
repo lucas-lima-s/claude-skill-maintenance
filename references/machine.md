@@ -22,6 +22,13 @@ scopes have their own files, `references/docker.md` and
   batch of its own, after which the elevated session ends. Before any admin
   action, create a System Restore point (`Checkpoint-Computer`) and confirm
   BitLocker state (`Get-BitLockerVolume`).
+- **Done means the real trigger ran.** A change to a startup entry, scheduled
+  task, service or path is reported as applied only after the step the real
+  trigger runs (the logon task, the service start) was executed and its result
+  read; flipping a switch or running part of it by hand is "attempted, not
+  verified". Task and service audits need an elevated session, because
+  protected entries are invisible without it; when not elevated the audit is
+  `not covered`, never "nothing found".
 - **Verify every effect.** System side effects (removing `hiberfil.sys` via
   `powercfg`, moving the pagefile, toggling services, `bcdedit`) and on-disk
   deletes can be silently suppressed by an agent sandbox. Check the free-space

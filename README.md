@@ -42,7 +42,7 @@ quarterly.
 | `projects` | `projetos`, `repos`, `git` | Git sync and cleanup across configured repositories: skips linked worktrees, deletes only branches proven merged, after a verified bundle |
 | `branches` | `branch` | Only the branch steps of `projects`: merged, squash-merged and remote branches |
 | `worktrees` | `worktree` | Only the orphan-worktree step of `projects`: folders git no longer knows, archived before removal |
-| `checks` | `consistency`, `health` | Consistency checks (repository inventory, secrets health and plaintext residue, skill freshness) |
+| `checks` | `consistency`, `health` | Consistency checks (repository inventory, secrets health and plaintext residue, skill freshness, Windows host health: tasks, startup, ai-memory, profile, drive letters) |
 | `system` | `sys`, `windows` | Windows root-junk sweep + admin tiering (hiberfil/pagefile/minidump) |
 | `dev-caches` | `dev`, `caches` | Relocatable dev tool caches + relocation env vars |
 | `appdata` | `app` | Orphan AppData of uninstalled apps/games, decided by a cross-check of every owner source |
@@ -193,6 +193,24 @@ cp config/maintenance.example.json config/maintenance.json
   "game_library_roots": [],
   "cloud_sync_roots": [],
   "secrets_check_command": null,
+  "scratch_purge_task": "scratch-purge",
+  "task_recent_run_days": 2,
+  "temp_growth_patterns": ["cdk.out*"],
+  "extra_cache_roots": [],
+  "ai_memory_data_dir": "%LOCALAPPDATA%\\ai-memory",
+  "ai_memory_port": 49374,
+  "ai_memory_wal_warn_mb": 512,
+  "ai_memory_task": "ai-memory serve",
+  "ai_memory_spool_warn_files": 10,
+  "ai_memory_spool_warn_hours": 24,
+  "profile_exit_warn_seconds": 5,
+  "profile_exit_timeout_seconds": 60,
+  "profile_bisect_slow_seconds": 2,
+  "profile_bisect_parallel": 4,
+  "startup_known_debuggers": ["vsjitdebugger", "ntsd", "cdb", "windbg", "drwtsn32", "dbgx.shell"],
+  "startup_ignored_entries": [],
+  "store_background_dependent_packages": ["MSTeams_8wekyb3d8bbwe", "5319275A.*_cv1g1gvanyjgm", "Microsoft.YourPhone_8wekyb3d8bbwe", "Microsoft.OutlookForWindows_8wekyb3d8bbwe"],
+  "onedrive_ignored_accounts": ["FileCoAuth"],
   "tools": []
 }
 ```

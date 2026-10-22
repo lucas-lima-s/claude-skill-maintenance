@@ -46,3 +46,45 @@ Also include `$AGENT_WORKBENCH_ROOT` when set. For each, run
 `git -C <dir> fetch --dry-run` and `git -C <dir> status -sb`, and report any
 repo more than one week behind origin or with local changes. Pulling belongs to
 the `update-tools` scope.
+
+## 3.4 Host health (Windows, read-only)
+
+Run `pwsh -NoProfile -File scripts/host_health.ps1 -ConfigPath config/maintenance.json`
+(add `-Bisect` to also name the profile line that slows `pwsh`). It runs the nine
+`scripts/hh_*.ps1` checks and prints one JSON array of
+`{check, verdict, subject, detail, evidence}` sorted from `candidate` to `keep`;
+a check that fails or prints unreadable output becomes an `unknown` finding, never
+an empty result. Nothing is enabled, disabled, edited or deleted: the user acts on
+a finding by hand, and a deletion goes through the R rule and a plan item like any
+other. Keys are in `SETUP.md`, section 2.
+
+- `hh_tasks.ps1`: `TEMP`/`TMP` point to `<scratch_root>\tmp`; the scratch purge
+  task exists, is enabled, last exited `0`, ran recently and every absolute
+  `.exe`/`.ps1` it names exists (an interpreter that moved, such as a PowerShell
+  that became a Store package, silently stops the purge); every scheduled task
+  with a failing last result, a missing executable or a path with an orphan
+  `S-1-5-21` SID. Without elevation protected tasks are invisible, so the task
+  sweep is `not covered`, never "nothing found".
+- `hh_aimemory.ps1`: WAL size, server listener, a Windows dynamic excluded port
+  range that covers the server port (bind error 10013; the fix is a one-port
+  `netsh int ipv4 add excludedportrange`, which the check suggests and never
+  runs), server task result and the age of `hook-spool`.
+- `hh_profile.ps1`: start-and-exit time of `pwsh` with the profile against
+  `-NoProfile`; modules that block process exit make the prompt look fast and the
+  window slow to close.
+- `hh_startup.ps1`: `Run` entries against `StartupApproved`, Startup folders,
+  enabled Store package tasks and `Image File Execution Options` `Debugger`
+  redirections (a cleaner that leaves one for a stopped service makes the
+  redirected program exit without opening).
+- `hh_storebg.ps1`: `LetAppsRunInBackground`, its allow list and
+  `GlobalUserDisabled` against the installed Store apps that need background
+  execution.
+- `hh_onedrive.ps1`: orphan work-account keys, sync mount points on a missing
+  path and credentials of an account that no longer exists.
+- `hh_driveletters.ps1`: references to a volume letter that does not exist in
+  environment variables, `Path`, `User Shell Folders`, scheduled tasks, Startup
+  shortcuts and `Run`/`RunOnce`; history keys are out of scope.
+- `hh_tempgrowth.ps1`: counts of `temp_growth_patterns` in the effective `TEMP`
+  and `%LOCALAPPDATA%\Temp`, with the probable origin (for example `cdk.out*` is
+  an aws-cdk-lib test that builds an `App` without `outdir`).
+- `hh_extracaches.ps1`: size and age of `extra_cache_roots`, always `review`.

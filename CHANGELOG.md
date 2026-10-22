@@ -6,6 +6,15 @@ Not yet tagged; builds on the untagged 1.2.0 content below.
 
 ### Added
 
+- `scripts/host_health.ps1` and nine read-only `scripts/hh_*.ps1` checks under
+  the `checks` scope (`references/checks.md`, 3.4): scratch and `TEMP` wiring,
+  scheduled-task health (failing result, missing executable, orphan SID),
+  ai-memory WAL, listener and excluded port range, `pwsh` profile exit time,
+  startup entries and `Image File Execution Options` redirections, Store
+  background policy, orphan OneDrive work-account residue, references to a
+  missing drive letter, temp growth by name pattern and extra cache roots.
+  Twenty-one config keys in `SETUP.md`, section 2. Nothing is changed by them.
+- Cross-cutting rule "Done means the real trigger ran" in `references/machine.md`.
 - `scripts/run_batch.ps1`, a sharded runner for a large list of owner-decided
   deletions. `Invoke-ShardedBatch` checks the decided file against `-Frozen`
   (its SHA-256), refuses rows that are not exactly `approved` or lack

@@ -24,7 +24,9 @@ $script:PlanScriptsRoot = $PSScriptRoot
 $script:ProvenanceCodeFiles = @(
     'denycore.ps1', 'denycore.json', 'plan.ps1', 'cleanup_helpers.ps1',
     'quarantine.ps1', 'measure.ps1', 'execution_log.ps1', 'executors.ps1',
-    'run_batch.ps1', 'batch_monitor.ps1'
+    'run_batch.ps1', 'batch_monitor.ps1', 'host_health.ps1', 'hh_tasks.ps1',
+    'hh_aimemory.ps1', 'hh_profile.ps1', 'hh_startup.ps1', 'hh_storebg.ps1',
+    'hh_onedrive.ps1', 'hh_driveletters.ps1', 'hh_tempgrowth.ps1', 'hh_extracaches.ps1'
 )
 $script:ProvenanceCodeExtensions = @('.ps1', '.py', '.json')
 $script:SyncRootVariables = @('OneDrive', 'OneDriveConsumer', 'OneDriveCommercial')

@@ -69,6 +69,24 @@ example; nothing is pre-filled with a real path.
 | `game_library_roots` | Phase 7 | `games: not configured, see SETUP.md`, scope skipped. |
 | `cloud_sync_roots` | Phase 8 | Falls back to `$env:OneDrive` / `$env:OneDriveConsumer` when present. |
 | `secrets_check_command` | Phase 3.2 | The command health check is skipped; 3.2 still reports plaintext `credentials.env*` residue. The command must print secret names only, never values (for example a vault CLI's `list` subcommand). It is shown to you and runs only after you confirm it; it never runs in `report`. |
+| `scratch_purge_task` | `checks` host health (`hh_tasks.ps1`) | Defaults to `scratch-purge`. Name of the scheduled task that purges `scratch_root`; the check verifies it exists, is enabled, last exited `0`, ran recently and that every absolute `.exe`/`.ps1` it names exists. |
+| `task_recent_run_days` | `checks` host health (`hh_tasks.ps1`) | Defaults to `2`. A purge task that did not run for longer is reported for review. |
+| `temp_growth_patterns` | `checks` host health (`hh_tempgrowth.ps1`) | Defaults to `["cdk.out*"]`. Name globs counted in the effective `TEMP`, `%LOCALAPPDATA%\Temp` and `scratch_root`; 20 or more matches, or 1 GiB, makes a candidate with the probable origin. Nothing is deleted. |
+| `extra_cache_roots` | `checks` host health (`hh_extracaches.ps1`) | Defaults to `[]`. Objects `{"path": "...", "kind": "pnpm-store"}` for caches outside the profile; each is measured and reported for review, never offered for deletion (the pnpm store is hardlink-shared; the safe removal is `pnpm store prune`, run by you). |
+| `ai_memory_data_dir` | `checks` host health (`hh_aimemory.ps1`) | Defaults to `%LOCALAPPDATA%\ai-memory`. A missing folder reports `not covered` (ai-memory not installed). |
+| `ai_memory_port` | `checks` host health (`hh_aimemory.ps1`) | Defaults to `49374`. The check looks for a listener and for a Windows dynamic excluded range that covers it. |
+| `ai_memory_wal_warn_mb` | `checks` host health (`hh_aimemory.ps1`) | Defaults to `512`. A `memory.sqlite-wal` above this size is reported for review. |
+| `ai_memory_task` | `checks` host health (`hh_aimemory.ps1`) | Defaults to `ai-memory serve`. Scheduled task of the server. |
+| `ai_memory_spool_warn_files` | `checks` host health (`hh_aimemory.ps1`) | Defaults to `10`. Old files in `hook-spool` at or above this count are reported for review. |
+| `ai_memory_spool_warn_hours` | `checks` host health (`hh_aimemory.ps1`) | Defaults to `24`. Age that makes a `hook-spool` file old. |
+| `profile_exit_warn_seconds` | `checks` host health (`hh_profile.ps1`) | Defaults to `5`. A `pwsh` start-and-exit with the profile that takes this long is reported for review. |
+| `profile_exit_timeout_seconds` | `checks` host health (`hh_profile.ps1`) | Defaults to `60`. The measured process is killed past this. |
+| `profile_bisect_slow_seconds` | `checks` host health (`hh_profile.ps1 -Bisect`) | Defaults to `2`. A profile line that takes this long in isolation is named. |
+| `profile_bisect_parallel` | `checks` host health (`hh_profile.ps1 -Bisect`) | Defaults to `4`. Isolated profile lines run at once. |
+| `startup_known_debuggers` | `checks` host health (`hh_startup.ps1`) | Defaults to the system debuggers. Any other `Debugger` under Image File Execution Options is reported for review. |
+| `startup_ignored_entries` | `checks` host health (`hh_startup.ps1`) | Defaults to `[]`. Startup entry names (wildcards allowed) skipped by the missing-executable check. |
+| `store_background_dependent_packages` | `checks` host health (`hh_storebg.ps1`) | Defaults to Teams, WhatsApp, Phone Link and the new Outlook. Installed packages (`-like` wildcards) that need background execution and are not in the policy's allow list are reported for review. |
+| `onedrive_ignored_accounts` | `checks` host health (`hh_onedrive.ps1`) | Defaults to `["FileCoAuth"]`. Account keys skipped by the orphan-account check. |
 | `tools` | Phase 13.2 | The configured-tool version-check loop is skipped entirely. Each `version_command` is shown to you and runs only after you confirm it. |
 
 ## 3. How to protect your own paths
