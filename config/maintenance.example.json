@@ -54,5 +54,25 @@
   "startup_ignored_entries": [],
   "store_background_dependent_packages": ["MSTeams_8wekyb3d8bbwe", "5319275A.*_cv1g1gvanyjgm", "Microsoft.YourPhone_8wekyb3d8bbwe", "Microsoft.OutlookForWindows_8wekyb3d8bbwe"],
   "onedrive_ignored_accounts": ["FileCoAuth"],
-  "tools": []
+  "tools": [],
+  "update_tools": {
+    "workers": 4,
+    "timeout_seconds": 180,
+    "global_timeout_seconds": 1800,
+    "delegate_user_scope": false,
+    "include_unknown_versions": false,
+    "include_disabled_plugins": false,
+    "allow_when_claude_running": false,
+    "winget_force_portable": false,
+    "choco_retry_ignore_deps_on_kb_error": false,
+    "wsl_apt": false,
+    "wsl_update": false,
+    "disabled_providers": [],
+    "self_exclude": [],
+    "extra_skill_roots": [],
+    "ai_memory_repo": "akitaonrails/ai-memory",
+    "ai_memory_post_hook": [],
+    "local_targets": [],
+    "post_hooks": []
+  }
 }

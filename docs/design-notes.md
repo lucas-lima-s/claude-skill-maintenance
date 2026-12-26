@@ -408,3 +408,34 @@ claim elsewhere in the documentation.
 - **Dehydration, compression, junctions, relocation and Known Folder moves** are
   not actions of this skill. It lists candidates and prints the steps; the user
   runs them.
+
+## 15. Why `update-tools` runs headless in concurrency lanes
+
+Updating a developer workstation spans both OS-level Windows Installer packages
+and independent user-space tools (git skill checkouts, standalone agent CLIs,
+IDE extensions, npm and dotnet tools, and local virtual environments). Running
+everything sequentially takes tens of minutes, while running everything
+blindly in parallel collides on Windows Installer's global `_MSIExecute` mutex
+(error `1618`), shared git checkouts behind multiple skill symlinks, and
+`installed_plugins.json`.
+
+`scripts/update_machine.py` therefore splits work into three coordinated lanes
+inside a single stdlib-only `ThreadPoolExecutor` (minimum three threads) with
+`CREATE_NO_WINDOW` and `DEVNULL` stdin on every subprocess:
+
+- **Lane 1 serializes MSI-capable installers** (`winget`, `choco`, and any
+  `local_targets` entry flagged `uses_msi: true`) with bounded retries on error
+  `1618`, running concurrently with all non-MSI lanes.
+- **Git checkouts are deduplicated by canonical top-level path** before
+  dispatch and guarded by per-repo locks plus `.git/index.lock` checks, using
+  `git pull --ff-only --no-autostash` so external edits never get clobbered.
+- **Self-host protection walks the Win32 Toolhelp32 ancestor chain** in-process
+  so an agent session never terminates or replaces its own host binary mid-run.
+- **User-scope Winget delegation from an elevated session** is opt-in, refuses
+  non-elevated callers, avoids dynamic PowerShell script files by invoking the
+  static Python worker (`--winget-worker`) with regex-validated package IDs and
+  sources inside a private `%LOCALAPPDATA%` directory, and always unregisters
+  the temporary `RunLevel Limited` task in `finally`.
+- **Exit code `2` distinguishes partial runs from clean (`0`) and fatal (`1`)
+  runs**, ensuring blocked apps, elevation gaps, parse warnings, and failed
+  post-hooks are never mistaken for full completion.

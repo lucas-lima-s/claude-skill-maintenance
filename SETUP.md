@@ -88,6 +88,7 @@ example; nothing is pre-filled with a real path.
 | `store_background_dependent_packages` | `checks` host health (`hh_storebg.ps1`) | Defaults to Teams, WhatsApp, Phone Link and the new Outlook. Installed packages (`-like` wildcards) that need background execution and are not in the policy's allow list are reported for review. |
 | `onedrive_ignored_accounts` | `checks` host health (`hh_onedrive.ps1`) | Defaults to `["FileCoAuth"]`. Account keys skipped by the orphan-account check. |
 | `tools` | Phase 13.2 | The configured-tool version-check loop is skipped entirely. Each `version_command` is shown to you and runs only after you confirm it. |
+| `update_tools` | `update-tools` scope (`update_machine.py`) | Built-in defaults apply: 4 workers, no user-scope delegation, no local targets and no post hooks. |
 
 ## 3. How to protect your own paths
 
@@ -853,3 +854,36 @@ attempt can be closed with `Resolve-ExecutionLogAttempt`; a `failed` or
 - Stalls come from verification of huge trees, not from deletion. Split such a
   tree into its own item, give it its own shard if needed, and budget minutes
   per walk.
+
+## 14. Parallel headless updates (`update-tools`)
+
+`scripts/update_machine.py` implements the opt-in `update-tools` scope using
+Python standard library only (`--check` dry-run by default, `--apply` after
+owner confirmation). All subprocesses launch with `CREATE_NO_WINDOW` and
+`DEVNULL` stdin, writing per-item logs and `run.json` (schema v1) under
+`<AGENT_TEMP>/maintenance-updates/` (or `config.scratch_root`).
+
+Optional keys under `config.update_tools` in `config/maintenance.json`:
+
+| Key | Default | Effect |
+|---|---|---|
+| `workers` | `4` | Worker threads (`>= 3`). Lane 1 serializes Windows Installer operations (`winget`, `choco`, `uses_msi` targets) while Lanes 2 and 3 run concurrently. |
+| `timeout_seconds` | `180` | Per-item subprocess timeout in seconds. |
+| `global_timeout_seconds` | `1800` | Whole-run budget in seconds. |
+| `delegate_user_scope` | `false` | When `true` and already running elevated, delegates user-scope `winget` items refused by admin context through a temporary `RunLevel Limited` task invoking `sys.executable --winget-worker` with strict ID validation and `finally` cleanup. Refused in non-elevated sessions. |
+| `include_unknown_versions` | `false` | When `false`, skips `winget` entries whose installed version is `Unknown` or `< ...`. |
+| `include_disabled_plugins` | `false` | When `false`, skips disabled Claude Code user plugins. |
+| `allow_when_claude_running` | `false` | When `false`, marks Claude plugin updates `blocked-in-use` if a `claude` process is active. |
+| `winget_force_portable` | `false` | When `true`, retries modified portable `winget` packages with `--force`. |
+| `choco_retry_ignore_deps_on_kb_error` | `false` | When `false`, legacy `KB2919355`/`kb2919442` dependency errors are reported with a suggested command without bypassing dependencies. |
+| `wsl_apt`, `wsl_update` | `false` | Opt-in toggles for WSL `apt-get upgrade` and `wsl --update`. |
+| `self_exclude` | `[]` | Extra CLI names or Winget IDs skipped as `skipped-self-host` alongside detected ancestor host processes. |
+| `local_targets` | `[]` | Structured per-machine targets (`npm-dir`, `pip-venv`, `github-release`, optional `uses_msi: true`). |
+| `ai_memory_post_hook` | `[]` | Optional argument array run after `ai-memory upgrade`; failure marks the item `partial`. |
+| `post_hooks` | `[]` | Optional argument arrays (`{"name", "when", "command", "report_only"}`) run after `--apply` (`when`: `always` or `git-skills-updated`; `report_only: true` logs non-zero exit as `warn` without failing exit code). |
+
+Exit codes: `0` when all selected items succeeded or were intentionally skipped,
+`2` on partial completion (any `requires-elevation`, `blocked-in-use`,
+`msi-busy`, `partial`, `timeout`, `parse-error`, `parse-warning`, `failed`,
+`failed-lock`, `not-covered`, or failed post-hook), and `1` on fatal config or
+argument errors.
