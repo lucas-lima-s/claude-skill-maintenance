@@ -140,7 +140,8 @@ def drop_junction(link: Path) -> None:
 
 
 def age_tree(path: Path, days: int) -> None:
-    stamp = time.time() - days * 86400
+    fixed_clock = datetime.fromisoformat("2026-10-21T10:00:00+00:00").timestamp()
+    stamp = min(time.time(), fixed_clock) - days * 86400
     for dirpath, _dirnames, filenames in os.walk(path, topdown=False):
         for name in filenames:
             os.utime(os.path.join(dirpath, name), (stamp, stamp))
